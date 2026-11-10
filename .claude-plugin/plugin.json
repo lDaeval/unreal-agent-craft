@@ -1,0 +1,10 @@
+{
+  "name": "unreal-agent-craft",
+  "version": "0.1.0",
+  "description": "Opinionated house rules for an AI agent that edits Unreal Engine Blueprint graphs and UMG widgets through the Unreal Editor MCP",
+  "author": {
+    "name": "lDaeval"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/lDaeval/unreal-agent-craft"
+}

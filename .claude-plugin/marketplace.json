@@ -1,0 +1,14 @@
+{
+  "name": "unreal-agent-craft",
+  "description": "House rules for AI agents that edit Unreal Engine Blueprint graphs and UMG widgets through the Unreal Editor MCP",
+  "owner": {
+    "name": "lDaeval"
+  },
+  "plugins": [
+    {
+      "name": "unreal-agent-craft",
+      "source": "./",
+      "description": "Skills for Blueprint graph layout and editing, and UMG widget design, with helper scripts for the Unreal Editor MCP"
+    }
+  ]
+}
