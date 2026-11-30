@@ -1,8 +1,9 @@
 # unreal-agent-craft
 
-Opinionated house rules for an AI agent that edits Unreal Engine Blueprint graphs and UMG widgets through the Unreal
-Editor MCP. The rules come from real project work: they say how a graph or widget should look, how to edit it safely,
-and which MCP calls fail in ways that are hard to see.
+Opinionated house rules for an AI agent that edits Unreal Engine Blueprint graphs, UMG widgets, Animation Blueprints and
+materials through the Unreal Editor MCP. The rules come from real project work, Epic's documentation and the engine
+source: they say how a graph, widget or material should look, what it costs, how to edit it safely, and which MCP calls
+fail in ways that are hard to see.
 
 ## Skills
 
@@ -10,6 +11,8 @@ and which MCP calls fail in ways that are hard to see.
 |---|---|
 | [`blueprint-graphs`](skills/blueprint-graphs/SKILL.md) | reading, creating or editing a Blueprint graph. Layout rules, editing procedure, MCP pitfalls, helper scripts. |
 | [`umg-widgets`](skills/umg-widgets/SKILL.md) | any UMG work: C++ versus Widget Blueprint, panel choice, layout, UI performance, designer previews, defaults. |
+| [`anim-blueprints`](skills/anim-blueprints/SKILL.md) | any Animation Blueprint work: data flow, thread-safe update, Fast Path, AnimGraph and state machine layout, LOD and tick settings. |
+| [`materials`](skills/materials/SKILL.md) | any material work: new material versus instance, master materials, permutations, graph layout, per-pixel cost, Nanite, runtime parameters, `MaterialTools` pitfalls. |
 
 `blueprint-graphs/scripts/` holds Python helpers that lint and re-lay out graphs through the editor MCP endpoint.
 
@@ -35,6 +38,8 @@ git submodule add https://github.com/lDaeval/unreal-agent-craft.git .agents/unre
 |---|---|
 | `.agents/unreal-agent-craft/skills/blueprint-graphs/SKILL.md` | reading or editing any Blueprint graph |
 | `.agents/unreal-agent-craft/skills/umg-widgets/SKILL.md` | any UMG work |
+| `.agents/unreal-agent-craft/skills/anim-blueprints/SKILL.md` | any Animation Blueprint work |
+| `.agents/unreal-agent-craft/skills/materials/SKILL.md` | any material, material instance or material function work |
 ```
 
 After cloning your project, run `git submodule update --init`.
@@ -42,7 +47,8 @@ After cloning your project, run `git submodule update --init`.
 ## Requirements
 
 * Unreal Engine 5.x with the Unreal Editor MCP plugin (Epic's built-in editor MCP, toolsets `BlueprintTools`,
-  `UMGToolSet`, `SlateInspectorToolset`) enabled, for the MCP parts of the skills. The pitfalls were collected on 5.8.
+  `MaterialTools`, `MaterialInstanceTools`, `UMGToolSet`, `SlateInspectorToolset`) enabled, for the MCP parts of the
+  skills. The pitfalls were collected on 5.8.
 * Python 3 for the scripts. The Python that ships with the engine works, for example
   `<UE>/Engine/Binaries/ThirdParty/Python3/Win64/python.exe`.
 * Environment variables for the scripts: `UE_MCP_HOST` (default `127.0.0.1`) and `UE_MCP_PORT` (default `8000`).
@@ -52,6 +58,10 @@ After cloning your project, run `git submodule update --init`.
 * [UE5 Style Guide by Allar](https://github.com/Allar/ue5-style-guide) - naming and asset conventions. These skills
   do not repeat it.
 * Epic's "Optimization Guidelines for UMG" - related reading for the UI performance rules in `umg-widgets`.
+* Epic's "Animation Optimization" and "Animation Budget Allocator" pages, and the Lyra sample's Animation Blueprints -
+  the basis of the performance rules in `anim-blueprints`.
+* Epic's "Working with Nanite-Enabled Content" and the `material_basics` skill that ships with the editor MCP - the
+  basis of the Nanite rules and the asset decision order in `materials`.
 
 ## License
 
