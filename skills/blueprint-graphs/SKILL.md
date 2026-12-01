@@ -48,6 +48,11 @@ The user reads and maintains these graphs by hand; a correct but messy graph cos
   the work as done.
 * Then capture an image of the graph (the editor screenshot, or the Slate inspector `Screenshot` tool that
   `scripts/editor_ui.py` wraps) and look at it. Positions can be correct while wires still run behind nodes.
+* Never drive the editor UI while the user works at the machine: the Slate inspector `Click`, `PressKey`, `Type`,
+  `Drag` and `Windows` `select` take the user's mouse and focus. `Snapshot` and `Screenshot` are safe; they capture
+  the view as it is. `relayout.py` and `editor_ui.py` click, so run them only when the user allows it. Without them,
+  check the layout with `get_node_infos` and `graph_lint.py`, and ask the user to open the graph when the current view
+  does not show it.
 * When re-laying out an existing graph, never merge duplicated getters back into one node: that undoes the user's
   own cleanup.
 
