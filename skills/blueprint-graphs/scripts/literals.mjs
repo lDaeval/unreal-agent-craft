@@ -16,8 +16,7 @@ export async function inline(graph)
 	let done = 0;
 	for (const [id, node] of nodes)
 	{
-		if (!LITERAL_TYPES.includes(node.type) || node.outs.length === 0 || node.ins[0].connected_pins.length > 0 ||
-			node.outs[0].connected_pins.length === 0)
+		if (!LITERAL_TYPES.includes(node.type) || node.outs.length === 0 || node.ins[0].connected_pins.length > 0)
 		{
 			continue;
 		}

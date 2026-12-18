@@ -93,7 +93,7 @@ afterwards. Every write is checked (an error reply raises).
   to move the part into a function (event graph). A wire whose last leg has no clean way keeps that leg behind a node
   and is reported.
 * `literals.mjs <graph path> [...]` - replaces Make Literal nodes with default values on the pins they feed. A literal
-  whose output feeds nothing is left alone.
+  whose output feeds nothing is deleted.
 * `graph_lint.mjs <graph path or Blueprint object path> [...] [--geom <geometry json>]` - reports overlaps, long data
   wires, wires behind nodes, wire-wire crossings, a cheap pure node whose consumers are spread over more than 250 units,
   and functions with too many exec nodes. Exit code 1 when it finds anything. Its node sizes are estimates unless
