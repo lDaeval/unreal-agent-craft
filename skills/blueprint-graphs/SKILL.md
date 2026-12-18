@@ -47,31 +47,63 @@ The user reads and maintains these graphs by hand; a correct but messy graph cos
 * After the edit, read the node positions back (`get_node_infos`) and fix overlaps and crossings before reporting
   the work as done.
 * Then capture an image of the graph (the editor screenshot, or the Slate inspector `Screenshot` tool that
-  `scripts/editor_ui.py` wraps) and look at it. Positions can be correct while wires still run behind nodes.
+  `scripts/editor_ui.mjs` wraps) and look at it. Positions can be correct while wires still run behind nodes.
 * When re-laying out an existing graph, never merge duplicated getters back into one node: that undoes the user's
   own cleanup.
 
 ## Scripts
 
-Scripts in `scripts/` are Python 3 and talk to the Unreal Editor MCP plugin (Epic's built-in editor MCP, toolsets
-`BlueprintTools` and `SlateInspectorToolset`), which must be running in the editor. Run them from the `scripts/`
-folder with any Python 3, for example the one that ships with the engine
-(`<UE>/Engine/Binaries/ThirdParty/Python3/Win64/python.exe`). Set `UE_MCP_HOST` (default `127.0.0.1`) and
-`UE_MCP_PORT` (default `8000`) when the endpoint differs. A graph path looks like
-`/Game/Folder/BP_Name.BP_Name:FunctionName`. They change assets in memory only; save the assets afterwards.
+Scripts in `scripts/` are Node ES modules (Node 18 or newer, no dependencies). They talk to the Unreal Editor MCP
+plugin (Epic's built-in editor MCP, toolsets `BlueprintTools` and `SlateInspectorToolset`), which must be running in
+the editor, through the one client of this repository, `mcp/ue_mcp.mjs`: one shared session, an error reply raises, a
+write is never sent twice. The endpoint is read from the nearest `.mcp.json` (entry `unreal-mcp`) or from the
+environment variable `UE_MCP_URL`. Run a script with `node <path to this repository>/skills/blueprint-graphs/scripts/<name>.mjs`.
+A graph path looks like `/Game/Folder/BP_Name.BP_Name:FunctionName`. They change assets in memory only; save the assets
+afterwards. Every write is checked (an error reply raises).
 
-* `relayout.py <Blueprint asset path> <graph name> [...] [--shot <dir>]` - re-lays out graphs from the node sizes
-  measured in the open editor and can save a screenshot of each result. Needs the Blueprint editor maximised and idle.
-* `dedupe.py <graph path> [...] [--dry]` - gives every consumer of a cheap pure node its own copy. Run `relayout.py`
-  afterwards.
-* `literals.py <graph path> [...]` - replaces Make Literal nodes with default values on the pins they feed.
-* `graph_lint.py <graph path or Blueprint object path> [...]` - reports overlaps, long data wires, wires behind nodes
-  and functions with too many exec nodes. Exit code 1 when it finds anything. Its node sizes are estimates.
-* `graph_layout.py [--apply] <graph path or Blueprint object path> [...]` - plans positions from estimated sizes
-  (prints them, or moves the nodes with `--apply`). `relayout.py` is the measured, better version.
-* Libraries, not run directly: `bp_mcp.py` (MCP client), `editor_ui.py` (Slate inspector helpers, never run it while
-  the user works in that editor), `graph_geom.py` (measures real node geometry), `graph_layout2.py` (layout from
-  measured geometry), `knots.py` (reroute tracks).
+* `relayout.mjs <Blueprint asset path> <graph name> [...] [--shot <dir>] [--locals]` - re-lays out graphs from the node
+  sizes measured in the open editor and can save a screenshot of each result. Needs the Blueprint editor maximised and
+  idle; it clicks and presses keys in that window, so never run it while someone works in the editor.
+  `relayout.mjs --measured <geometry json> <graph path> [--dry] [--locals]` does the same without the editor window
+  (geometry from a JSON file, a copy uses the geometry of its original); `--dry` writes nothing and prints the copies,
+  lanes and reroute positions.
+  The run: remove reroute nodes, copy cheap pure chains for far consumers, lay out, (with `--locals` keep the outputs
+  whose wire finds no lane in a local variable and lay out again), route lanes. Every move of nodes ends in the lane
+  step, also after a failure. The set of connections before and after (reroute nodes collapsed, copies mapped to their
+  originals, local getters to their source pin) is compared: a difference raises. The layout puts the Return node of a
+  side branch at the right end, below all nodes; its exec wire drops through one reroute node and runs straight.
+* `dedupe.mjs <graph path> [...] [--dry] [--locals]` - copies a cheap pure node (getter, literal, operator, array item,
+  math, string and array library call) together with its cheap input chain for every consumer that is far from the
+  nearest one. An input that is not cheap (a loop Index, a function input) is wired to the copy from the same source
+  pin. A node that reads a clock or a random stream, or takes an input by reference, is never copied. A copy gets every
+  default value of the original (an empty text too), read back. It only reports expensive pure nodes and, without
+  `--locals`, outputs of impure nodes that feed far consumers. Run `relayout.mjs` afterwards.
+  With `--locals`, in a function graph, an output of an impure node (a loop Index, a call result; never a Set) goes into
+  a new LOCAL variable of that function (`add_variable` with the graph, a renamed variable is removed again; never a
+  member variable) only when its consumers are far apart (laid out graph) or its wire found no lane within the limit
+  (`relayout.mjs`): one Set right after the exec output, one getter next to every consumer. The Set must run before
+  every consumer on every path (every exec entry into the region behind the output comes from inside the region):
+  otherwise nothing is created and the reason is printed. The nodes are read back from the editor. A failure removes
+  the variable and the nodes again. An event graph or a macro gets no variable; it is only reported.
+* `knots.mjs` (library: `strip`, `add`, `connectionSet`, `compareConnections`) - writes link the new route first and
+  delete or replace the old one last, so no pin is left without its source. It routes every long data wire, wire
+  behind a node or crossing wire along a horizontal lane: straight from the output pin when that line is free, else
+  through reroute nodes below the exec row. A lane sits at most two track spacings below the lowest node of its x range;
+  a wire with no lane within that limit is kept direct and reported with the hint to use `--locals` (function graph) or
+  to move the part into a function (event graph). A wire whose last leg has no clean way keeps that leg behind a node
+  and is reported.
+* `literals.mjs <graph path> [...]` - replaces Make Literal nodes with default values on the pins they feed. A literal
+  whose output feeds nothing is left alone.
+* `graph_lint.mjs <graph path or Blueprint object path> [...] [--geom <geometry json>]` - reports overlaps, long data
+  wires, wires behind nodes, wire-wire crossings, a cheap pure node whose consumers are spread over more than 250 units,
+  and functions with too many exec nodes. Exit code 1 when it finds anything. Its node sizes are estimates unless
+  `--geom` gives measured geometry.
+* `graph_layout.mjs [--apply] <graph path or Blueprint object path> [...]` - plans positions from estimated sizes
+  (prints them, or moves the nodes with `--apply`). `relayout.mjs` is the measured, better version.
+* Libraries, not run directly: `graph_model.mjs` (reads a graph, `write` for checked BlueprintTools calls, size
+  estimates), `graph_util.mjs`, `editor_ui.mjs` (Slate inspector helpers; they click, so never use them while the user
+  works in that editor), `graph_geom.mjs` (measures real node geometry), `graph_layout2.mjs` (layout from measured
+  geometry).
 
 ## MCP pitfalls
 

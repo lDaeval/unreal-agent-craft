@@ -11,7 +11,9 @@ and which MCP calls fail in ways that are hard to see.
 | [`blueprint-graphs`](skills/blueprint-graphs/SKILL.md) | reading, creating or editing a Blueprint graph. Layout rules, editing procedure, MCP pitfalls, helper scripts. |
 | [`umg-widgets`](skills/umg-widgets/SKILL.md) | any UMG work: C++ versus Widget Blueprint, panel choice, layout, UI performance, designer previews, defaults. |
 
-`blueprint-graphs/scripts/` holds Python helpers that lint and re-lay out graphs through the editor MCP endpoint.
+`blueprint-graphs/scripts/` holds Node scripts that lint and re-lay out graphs through the editor MCP endpoint, and
+`mcp/ue_mcp.mjs` is the one client they share: it also calls any toolset from the command line, saves images, and runs
+editor Python (`py`).
 
 ## Install for Claude Code
 
@@ -43,9 +45,9 @@ After cloning your project, run `git submodule update --init`.
 
 * Unreal Engine 5.x with the Unreal Editor MCP plugin (Epic's built-in editor MCP, toolsets `BlueprintTools`,
   `UMGToolSet`, `SlateInspectorToolset`) enabled, for the MCP parts of the skills. The pitfalls were collected on 5.8.
-* Python 3 for the scripts. The Python that ships with the engine works, for example
-  `<UE>/Engine/Binaries/ThirdParty/Python3/Win64/python.exe`.
-* Environment variables for the scripts: `UE_MCP_HOST` (default `127.0.0.1`) and `UE_MCP_PORT` (default `8000`).
+* Node 18 or newer for the scripts and the client (no packages to install).
+* The endpoint is read from the nearest `.mcp.json` (entry `unreal-mcp`, searched from the client folder and the
+  working directory upwards), or from the environment variable `UE_MCP_URL` (default `http://127.0.0.1:8000/mcp`).
 
 ## Prior art
 
