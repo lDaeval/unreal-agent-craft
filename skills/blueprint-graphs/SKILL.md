@@ -69,29 +69,33 @@ afterwards. Every write is checked (an error reply raises).
   lanes and reroute positions.
   The run: remove reroute nodes, copy cheap pure chains for far consumers, lay out, (with `--locals` keep the outputs
   whose wire finds no lane in a local variable and lay out again), route lanes. Every move of nodes ends in the lane
-  step, also after a failure. The set of connections before and after (reroute nodes collapsed, copies mapped to their
-  originals, local getters to their source pin) is compared: a difference raises. The layout puts the Return node of a
-  side branch at the right end, below all nodes; its exec wire drops through one reroute node and runs straight.
+  step. When a step fails, the whole graph is still laid out (estimated sizes for nodes without measured geometry)
+  before the lanes; if that fails too, no lane is routed. The set of connections before and after (reroute nodes
+  collapsed, copies mapped to their originals, local getters to their source pin, the value wire of every Set checked)
+  is compared: a difference raises. The layout puts the Return node of a side branch at the right end, below all
+  nodes; its exec wire drops through one reroute node and runs straight.
 * `dedupe.mjs <graph path> [...] [--dry] [--locals]` - copies a cheap pure node (getter, literal, operator, array item,
   math, string and array library call) together with its cheap input chain for every consumer that is far from the
   nearest one. An input that is not cheap (a loop Index, a function input) is wired to the copy from the same source
   pin. A node that reads a clock or a random stream, or takes an input by reference, is never copied. A copy gets every
-  default value of the original (an empty text too), read back. It only reports expensive pure nodes and, without
-  `--locals`, outputs of impure nodes that feed far consumers. Run `relayout.mjs` afterwards.
+  default value of the original (an empty text too), read back; a copy that cannot be made is reported and the
+  consumer keeps the original. It reports expensive pure nodes and, without `--locals`, outputs of impure nodes that
+  feed far consumers. Run `relayout.mjs` afterwards.
   With `--locals`, in a function graph, an output of an impure node (a loop Index, a call result; never a Set) goes into
   a new LOCAL variable of that function (`add_variable` with the graph, a renamed variable is removed again; never a
-  member variable) only when its consumers are far apart (laid out graph) or its wire found no lane within the limit
-  (`relayout.mjs`): one Set right after the exec output, one getter next to every consumer. The Set must run before
-  every consumer on every path (every exec entry into the region behind the output comes from inside the region):
-  otherwise nothing is created and the reason is printed. The nodes are read back from the editor. A failure removes
-  the variable and the nodes again. An event graph or a macro gets no variable; it is only reported.
-* `knots.mjs` (library: `strip`, `add`, `connectionSet`, `compareConnections`) - writes link the new route first and
-  delete or replace the old one last, so no pin is left without its source. It routes every long data wire, wire
-  behind a node or crossing wire along a horizontal lane: straight from the output pin when that line is free, else
-  through reroute nodes below the exec row. A lane sits at most two track spacings below the lowest node of its x range;
-  a wire with no lane within that limit is kept direct and reported with the hint to use `--locals` (function graph) or
-  to move the part into a function (event graph). A wire whose last leg has no clean way keeps that leg behind a node
-  and is reported.
+  member variable) only when it has 2 or more consumer nodes and they are far apart (laid out graph) or its wire found
+  no lane within the limit (`relayout.mjs`): one Set right after the exec output, one getter next to every consumer.
+  The Set must run before every consumer on every path: every exec entry into the part behind the output that leads
+  to a consumer comes from inside that part. Otherwise nothing is created and the reason is printed. The nodes are read
+  back from the editor. A failure removes the variable and the nodes again. An event graph, a macro or a collapsed
+  graph gets no variable; it is only reported.
+* `knots.mjs` (library: `strip`, `add`, `connectionSet`, `checkSetters`, `compareConnections`) - writes link the new
+  route first and delete or replace the old one last, so no pin is left without its source. It routes every long data
+  wire, wire behind a node or crossing wire along a horizontal lane: straight from the output pin when that line is
+  free, else through reroute nodes below the exec row. A lane sits at most two track spacings below the lowest node of
+  its x range; a wire with no lane within that limit is kept direct and reported (with 2 or more consumers `--locals`
+  keeps it in a variable; in an event graph move the part into a function). A wire whose last leg has no clean way
+  keeps that leg behind a node and is reported.
 * `literals.mjs <graph path> [...]` - replaces Make Literal nodes with default values on the pins they feed. A literal
   whose output feeds nothing is deleted.
 * `graph_lint.mjs <graph path or Blueprint object path> [...] [--geom <geometry json>]` - reports overlaps, long data
@@ -104,6 +108,8 @@ afterwards. Every write is checked (an error reply raises).
   estimates), `graph_util.mjs`, `editor_ui.mjs` (Slate inspector helpers; they click, so never use them while the user
   works in that editor), `graph_geom.mjs` (measures real node geometry), `graph_layout2.mjs` (layout from measured
   geometry).
+* `node tests/run_tests.mjs` runs the scripts against a fake editor (`tests/fake_editor.mjs`, no Unreal needed). Run
+  it after every change to `dedupe`, `knots` or `relayout`; exit code 1 on a failure.
 
 ## MCP pitfalls
 

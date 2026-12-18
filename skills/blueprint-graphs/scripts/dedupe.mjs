@@ -6,10 +6,11 @@
 // A graph path looks like /Game/Folder/BP_Name.BP_Name:FunctionName. Reroute nodes are removed first. Run relayout.mjs
 // afterwards. A pure node that is not cheap and feeds far consumers is only reported: keep its result in a local
 // variable. A node that reads a clock or a random stream, or takes an input by reference, is never copied.
-// --locals does that for the outputs of impure nodes (a loop Index, a call result) that feed consumers far apart, in a
-// function graph: a local variable of the function, one Set after the exec output that makes the value valid, one
-// getter next to every consumer. The Set must run before every consumer on every path: otherwise the output is left as
-// it is and the reason is printed. An event graph or a macro never gets a variable; it is only reported.
+// --locals does that for the outputs of impure nodes (a loop Index, a call result) that feed 2 or more consumer nodes
+// far apart, in a function graph: a local variable of the function, one Set after the exec output that makes the value
+// valid, one getter next to every consumer. The Set must run before every consumer on every path: otherwise the output
+// is left as it is and the reason is printed. An event graph, a macro or a collapsed graph never gets a variable; it
+// is only reported.
 // Every write is checked (an error reply raises), and the set of connections before and after is compared.
 
 import path from 'node:path';
@@ -24,7 +25,8 @@ import { repr, sortedBy, startsWithAny, takeSwitch } from './graph_util.mjs';
 
 const OPERATOR_NODES = ['K2Node_PromotableOperator', 'K2Node_CommutativeAssociativeBinaryOperator'];
 const LOCAL_TYPES = {
-	Integer: 'int', Boolean: 'bool', Float: 'float', Byte: 'byte', String: 'string', Name: 'name', Text: 'text',
+	Integer: 'int', Boolean: 'bool', Float: 'float', 'Float (single-precision)': 'float',
+	'Float (double-precision)': 'float', Byte: 'byte', String: 'string', Name: 'name', Text: 'text',
 };
 const OPERATOR_IDS = {
 	'+': 'Add', '-': 'Subtract', '*': 'Multiply', '/': 'Divide', '==': 'Equal(==)', '!=': 'NotEqual(!=)',
@@ -32,15 +34,16 @@ const OPERATOR_IDS = {
 };
 
 // What the pipeline added, for the connection check and the geometry: copies (copy id -> original id), getters of a
-// local variable or function input (getter id -> [node id, output index]), the Set nodes of local variables, and
-// templates (new node id -> id of a node of the same type) for the geometry only.
+// local variable or function input (getter id -> [node id, output index]), the Set nodes of local variables (Set id ->
+// [node id, output index] of the value it stores), and templates (new node id -> id of a node of the same type) for
+// the geometry only.
 export class Mapping
 {
 	constructor()
 	{
 		this.copies = new Map();
 		this.getters = new Map();
-		this.setters = new Set();
+		this.setters = new Map();
 		this.templates = new Map();
 	}
 
@@ -150,6 +153,7 @@ class Copier
 		this.nodes = nodes;
 		this.dry = dry;
 		this.serial = new Map();
+		this.reason = '';
 		this.copies = mapping.copies;
 	}
 
@@ -158,9 +162,24 @@ class Copier
 		return (await write('get_node_infos', { nodes: [ref] }))[0];
 	}
 
-	// Creates a node of the same type as original. Returns [id, ref] or null.
+	// A text when the new node does not have the pins of the original; checked before any wire is made.
+	shapeProblem(original, info)
+	{
+		for (const [side, mine, theirs] of [['input', info.input_pins, original.ins],
+			['output', info.output_pins, original.outs]])
+		{
+			if (mine.length !== theirs.length)
+			{
+				return `the new node has ${mine.length} ${side} pins, the original ${theirs.length}`;
+			}
+		}
+		return null;
+	}
+
+	// Creates a node of the same type as original. Returns [id, ref] or null; this.reason says why not.
 	async create(original, pos)
 	{
+		this.reason = 'no node type of that name';
 		if (this.dry)
 		{
 			const count = (this.serial.get(original.id) ?? 0) + 1;
@@ -171,11 +190,9 @@ class Copier
 		for (const typeId of await typeIdsFor(this.graph, original))
 		{
 			let ref;
-			let info;
 			try
 			{
 				ref = await write('create_node', { graph: this.graph, type_id: typeId, pos: { x: pos[0], y: pos[1] } });
-				info = await this.read(ref);
 			}
 			catch (error)
 			{
@@ -185,12 +202,30 @@ class Copier
 				}
 				continue;
 			}
+			let info;
+			try
+			{
+				info = await this.read(ref);
+			}
+			catch (error)
+			{
+				if (!isToolError(error))
+				{
+					throw error;
+				}
+				await write('delete_node', { node: ref });
+				continue;
+			}
 			const family = (id) => id.replace(/_[^_]*$/, '');
-			if (info.type_id === original.type ||
-				(startsWithAny(original.id, OPERATOR_NODES) && family(shortOf(ref)) === family(original.id)))
+			const same = info.type_id === original.type ||
+				(startsWithAny(original.id, OPERATOR_NODES) && family(shortOf(ref)) === family(original.id));
+			const problem = (same ? null : `the new node is ${info.type_id}, not ${original.type}`) ||
+				this.shapeProblem(original, info);
+			if (!problem)
 			{
 				return [shortOf(ref), ref];
 			}
+			this.reason = problem;
 			await write('delete_node', { node: ref });
 		}
 		return null;
@@ -211,6 +246,10 @@ class Copier
 	{
 		const info = await this.read(ref);
 		const sides = [['in', info.input_pins, original.ins], ['out', info.output_pins, original.outs]];
+		if (info.type_id !== original.type)
+		{
+			return `the node reads back as ${info.type_id}, not ${original.type}`;
+		}
 		for (const [side, mine, theirs] of sides)
 		{
 			if (mine.length !== theirs.length)
@@ -268,7 +307,7 @@ class Copier
 		const created = await this.create(original, pos);
 		if (!created)
 		{
-			console.log(`  cannot create a copy of ${src} (${original.type})`);
+			console.log(`  cannot copy ${src} (${original.type}): ${this.reason}`);
 			return null;
 		}
 		const [id, ref] = created;
@@ -317,7 +356,18 @@ class Copier
 		{
 			for (const record of made)
 			{
-				await write('delete_node', { node: record.ref });
+				try
+				{
+					await write('delete_node', { node: record.ref });
+				}
+				catch (error)
+				{
+					if (!isToolError(error))
+					{
+						throw error;
+					}
+					console.log(`  could not remove ${record.id}: ${error.message}`);
+				}
 			}
 		}
 	}
@@ -388,7 +438,19 @@ class Copier
 			const target = order[step];
 			const made = [];
 			const at = [node.pos[0], node.pos[1] + 60 * step];
-			const record = await this.build(id, at, made);
+			let record = null;
+			try
+			{
+				record = await this.build(id, at, made);
+			}
+			catch (error)
+			{
+				if (!isToolError(error))
+				{
+					throw error;
+				}
+				console.log(`  cannot copy ${id}: ${error.message}`);
+			}
 			if (!record)
 			{
 				await this.discard(made);
@@ -466,7 +528,6 @@ class Locals
 		}
 		this.taken = new Set();
 		this.serial = 0;
-		this.report = [];
 	}
 
 	// The impure nodes that run the node id: itself, or the impure consumers behind a pure chain.
@@ -510,12 +571,34 @@ class Locals
 		return seen;
 	}
 
-	// A text when a node behind exec output k of node id can also be entered without passing that output.
-	enteredFromOutside(id, k, reach)
+	// Every node that runs after node id through any exec output.
+	execClosure(id)
+	{
+		const seen = new Set();
+		this.nodes.get(id).outs.forEach((pin, outIndex) =>
+		{
+			if (isExec(pin))
+			{
+				for (const reached of this.execReach(id, outIndex))
+				{
+					seen.add(reached);
+				}
+			}
+		});
+		return seen;
+	}
+
+	// A text when a node behind exec output k of node id that leads to a consumer can also be entered without passing
+	// that output.
+	enteredFromOutside(id, k, reach, owners)
 	{
 		const target = shortOf(this.nodes.get(id).outs[k].connected_pins[0].node);
 		for (const r of [...reach].filter((x) => x !== id).sort())
 		{
+			if (!owners.has(r) && ![...this.execClosure(r)].some((reached) => owners.has(reached)))
+			{
+				continue;
+			}
 			for (const pin of this.nodes.get(r).ins)
 			{
 				for (const connected of isExec(pin) ? pin.connected_pins : [])
@@ -549,7 +632,7 @@ class Locals
 			{
 				continue;
 			}
-			const problem = this.enteredFromOutside(id, k, reach);
+			const problem = this.enteredFromOutside(id, k, reach, owners);
 			if (problem === null)
 			{
 				return [k, null];
@@ -575,8 +658,17 @@ class Locals
 					return;
 				}
 				const links = outLinks(this.nodes, id).filter((entry) => entry[0] === outIndex);
-				if (links.length > 0 &&
-					(forced.has(`${id}\u0001${outIndex}`) || (trustPositions && isFar(this.nodes, id, links, true))))
+				const isForced = forced.has(`${id}\u0001${outIndex}`);
+				if (new Set(links.map(([, target]) => target)).size < 2)
+				{
+					if (isForced && links.length > 0)
+					{
+						console.log(`  ${id}.${pin.name} has one far consumer and no lane: kept direct ` +
+							'(a local variable needs 2 or more consumers)');
+					}
+					return;
+				}
+				if (isForced || (trustPositions && isFar(this.nodes, id, links, true)))
 				{
 					result.push([id, outIndex, links]);
 				}
@@ -636,8 +728,9 @@ class Locals
 	}
 
 	// A Set or Get node of the local variable, read back from the editor, so that its type and pins are the real ones;
-	// a dry run has no editor and uses the pins that the editor reports for such nodes. null on failure.
-	async make(prefix, name, typeId, pos)
+	// a dry run has no editor and uses the pins that the editor reports for such nodes. null on failure. Every node
+	// made goes on the undo list at once.
+	async make(prefix, name, typeId, pos, undo)
 	{
 		const kind = `K2Node_Variable${prefix}`;
 		if (this.dry)
@@ -670,6 +763,7 @@ class Locals
 				}
 				continue;
 			}
+			undo.push(['delete_node', { node: ref }]);
 			const info = (await write('get_node_infos', { nodes: [ref] }))[0];
 			const pins = [...info.input_pins, ...info.output_pins].map((pin) => pin.name);
 			if (shortOf(ref).startsWith(kind) && pins.includes(name) && !pins.includes('self'))
@@ -688,9 +782,10 @@ class Locals
 		return null;
 	}
 
-	// Adds the local variable. The editor renames a clashing name silently, so the new names are read back: anything
-	// but exactly `name` is removed again.
-	async addVariable(name, variable)
+	// Adds the local variable. The remove step goes on the undo list right after the write. The editor renames a
+	// clashing name silently, so the new names are read back: anything but exactly `name` goes on the undo list too and
+	// stops the run.
+	async addVariable(name, variable, undo)
 	{
 		const args = { blueprint: this.blueprint, name, type_name: variable[0], graph: this.graphRef };
 		if (variable[1])
@@ -700,22 +795,23 @@ class Locals
 		const members = new Set(await write('list_variables', { blueprint: this.blueprint }));
 		const localsBefore = new Set(await this.localNames());
 		await write('add_variable', args);
+		undo.push(['remove_variable', { blueprint: this.blueprint, name, graph: this.graphRef }]);
 		const membersAfter = await write('list_variables', { blueprint: this.blueprint });
 		const newMembers = membersAfter.filter((n) => !members.has(n));
 		const newLocals = (await this.localNames()).filter((n) => !localsBefore.has(n));
+		for (const member of newMembers)
+		{
+			undo.push(['remove_variable', { blueprint: this.blueprint, name: member }]);
+		}
+		for (const local of newLocals.filter((n) => n !== name))
+		{
+			undo.push(['remove_variable', { blueprint: this.blueprint, name: local, graph: this.graphRef }]);
+		}
 		if (newMembers.length > 0 || !(newLocals.length === 1 && newLocals[0] === name))
 		{
-			for (const member of newMembers)
-			{
-				await write('remove_variable', { blueprint: this.blueprint, name: member });
-			}
-			for (const local of newLocals)
-			{
-				await write('remove_variable', { blueprint: this.blueprint, name: local, graph: this.graphRef });
-			}
 			const listed = (names) => `[${names.sort().map(repr).join(', ')}]`;
 			throw new McpError(`variable ${name} did not become a local variable of ${this.graph} (new members: ` +
-				`${listed(newMembers)}, new locals: ${listed(newLocals)}): removed, stopped`, 'tool');
+				`${listed(newMembers)}, new locals: ${listed(newLocals)})`, 'tool');
 		}
 	}
 
@@ -771,24 +867,21 @@ class Locals
 		{
 			if (!this.dry)
 			{
-				await this.addVariable(name, variable);
-				undo.push(['remove_variable', { blueprint: this.blueprint, name, graph: this.graphRef }]);
+				await this.addVariable(name, variable, undo);
 			}
-			setter = await this.make('Set', name, pin.type_id, [source.pos[0] + 60, source.pos[1] + 60]);
+			setter = await this.make('Set', name, pin.type_id, [source.pos[0] + 60, source.pos[1] + 60], undo);
 			if (!setter)
 			{
 				throw new McpError(`cannot create the Set node of local variable ${name}`, 'tool');
 			}
-			undo.push(['delete_node', { node: { refPath: setter.ref } }]);
 			for (const target of order)
 			{
-				const getter = await this.make('Get', name, pin.type_id, this.nodes.get(target).pos);
+				const getter = await this.make('Get', name, pin.type_id, this.nodes.get(target).pos, undo);
 				getters.set(target, getter);
 				if (!getter)
 				{
 					throw new McpError(`cannot create the Get node of local variable ${name}`, 'tool');
 				}
-				undo.push(['delete_node', { node: { refPath: getter.ref } }]);
 			}
 			setExec = firstPin(setter.ins, true);
 			setData = firstPin(setter.ins, false);
@@ -850,7 +943,7 @@ class Locals
 		link(this.nodes, id, k, setter.id, setExec);
 		link(this.nodes, setter.id, setThen, targetId, targetIndex);
 		link(this.nodes, id, outIndex, setter.id, setData);
-		this.mapping.setters.add(setter.id);
+		this.mapping.setters.set(setter.id, [id, outIndex]);
 		if (setTemplate)
 		{
 			this.mapping.templates.set(setter.id, setTemplate);
@@ -869,12 +962,6 @@ class Locals
 				link(this.nodes, getter.id, 0, target, inIndex);
 			}
 		}
-		this.report.push({
-			variable: name,
-			source: [id, outIndex],
-			set: setter.id,
-			getters: Object.fromEntries([...getters].map(([target, getter]) => [getter.id, target])),
-		});
 		return true;
 	}
 
@@ -908,8 +995,8 @@ class Locals
 			}
 			else if (this.kind === 'macro')
 			{
-				console.log(`  ${label} feeds ${consumers} far consumers in a macro: a macro has no local variable, ` +
-					'keep the value by hand or move this part into a function');
+				console.log(`  ${label} feeds ${consumers} far consumers in a macro or collapsed graph: it has no ` +
+					'local variable, keep the value by hand or move this part into a function');
 			}
 			else
 			{
@@ -926,7 +1013,9 @@ class Locals
 // afterwards. `nodes` (no reroute nodes) is updated to match. Returns the Mapping.
 export async function dedupeNodes(graph, nodes, options = {})
 {
-	const { dry = false, trustPositions = true, locals = false, forced = [], hints = true } = options;
+	const {
+		dry = false, trustPositions = true, locals = false, forced = [], hints = true, localsHint = true,
+	} = options;
 	const mapping = options.mapping ?? new Mapping();
 	const copier = new Copier(graph, nodes, dry, mapping);
 	await copier.run(trustPositions);
@@ -961,7 +1050,7 @@ export async function dedupeNodes(graph, nodes, options = {})
 		node.outs.forEach((pin, outIndex) =>
 		{
 			const links = outLinks(nodes, id).filter((entry) => entry[0] === outIndex);
-			if (!isExec(pin) && isFar(nodes, id, links, trustPositions) && !locals)
+			if (!isExec(pin) && isFar(nodes, id, links, trustPositions) && !locals && localsHint)
 			{
 				console.log(`  output ${id}.${pin.name} feeds far consumers: keep it in a local variable (--locals)`);
 			}
@@ -990,6 +1079,7 @@ export async function dedupe(graph, dry = false, trustPositions = true, locals =
 	const after = dry ? nodes : await load(graph);
 	knots.compareConnections(before,
 		knots.connectionSet(after, mapping.copies, mapping.getters, mapping.setters));
+	knots.checkSetters(after, mapping.setters, mapping.copies);
 	console.log(`  connections unchanged: ${before.size}`);
 	return mapping;
 }

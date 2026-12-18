@@ -44,17 +44,6 @@ export async function strip(nodes)
 		return false;
 	}
 
-	const source = (knot) =>
-	{
-		const connected = nodes.get(knot).ins[0].connected_pins;
-		if (connected.length === 0)
-		{
-			return null;
-		}
-		const upstream = shortOf(connected[0].node);
-		return upstream.startsWith('K2Node_Knot') ? source(upstream) : [connected[0].node, connected[0].index_id];
-	};
-
 	const targets = (knot) =>
 	{
 		const result = [];
@@ -74,24 +63,35 @@ export async function strip(nodes)
 	};
 
 	const links = [];
-	for (const knot of knots)
+	for (const [id, node] of nodes)
 	{
-		const sourceIn = nodes.get(knot).ins[0].connected_pins;
-		if (sourceIn.length > 0 && shortOf(sourceIn[0].node).startsWith('K2Node_Knot'))
+		if (id.startsWith('K2Node_Knot'))
 		{
 			continue;
 		}
-		const found = source(knot);
-		if (found)
+		node.outs.forEach((pin, outIndex) =>
 		{
-			for (const target of targets(knot))
+			for (const connected of pin.connected_pins)
 			{
-				links.push([found, target]);
+				if (shortOf(connected.node).startsWith('K2Node_Knot'))
+				{
+					for (const target of targets(shortOf(connected.node)))
+					{
+						links.push([[{ refPath: node.ref }, outIndex], target]);
+					}
+				}
 			}
-		}
+		});
 	}
+	const done = new Set();
 	for (const [[sourceRef, sourceIndex], [targetRef, targetIndex]] of links)
 	{
+		const key = [sourceRef.refPath, sourceIndex, targetRef.refPath, targetIndex].join('\u0001');
+		if (done.has(key))
+		{
+			continue;
+		}
+		done.add(key);
 		await write('connect_pins', {
 			output_pin: pinRef(sourceRef, sourceIndex, 'EGPD_Output'),
 			input_pin: pinRef(targetRef, targetIndex, 'EGPD_Input'),
@@ -142,9 +142,10 @@ export function bypass(nodes)
 
 // Every connection as [source id, output index, target id, input index], reroute nodes collapsed, as a Map from a key
 // to the tuple. A copy counts as its original (copies: Map copy id -> original id); a getter of a local variable or
-// function input counts as the output it stands for (getters: Map getter id -> [node id, output index]); a Set node of
-// a local variable (setters) is passed through on its exec pins and its value wire is left out.
-export function connectionSet(nodes, copies = new Map(), getters = new Map(), setters = new Set())
+// function input counts as the output it stands for (getters: Map getter id -> [node id, output index], also through
+// a copy of the getter); a Set node of a local variable (setters: Map Set id -> [node id, output index]) is passed
+// through on its exec pins and its value wire is left out: checkSetters proves that wire.
+export function connectionSet(nodes, copies = new Map(), getters = new Map(), setters = new Map())
 {
 	const targets = (connected) =>
 	{
@@ -173,7 +174,7 @@ export function connectionSet(nodes, copies = new Map(), getters = new Map(), se
 		}
 		node.outs.forEach((pin, outIndex) =>
 		{
-			const source = getters.get(id) ?? [copies.get(id) ?? id, outIndex];
+			const source = getters.get(copies.get(id) ?? id) ?? [copies.get(id) ?? id, outIndex];
 			for (const connected of pin.connected_pins)
 			{
 				for (const [target, inIndex] of targets(connected))
@@ -185,6 +186,41 @@ export function connectionSet(nodes, copies = new Map(), getters = new Map(), se
 		});
 	}
 	return found;
+}
+
+// [node id, output index] that feeds input inIndex of node id, followed back through reroute nodes, or null.
+export function dataSource(nodes, id, inIndex)
+{
+	let connected = nodes.get(id).ins[inIndex].connected_pins;
+	while (connected.length > 0)
+	{
+		const upstream = shortOf(connected[0].node);
+		if (!isKnot(upstream))
+		{
+			return connected.length === 1 ? [upstream, connected[0].index_id] : null;
+		}
+		connected = nodes.get(upstream).ins[0].connected_pins;
+	}
+	return null;
+}
+
+// Raises McpError unless the value input of every Set node of a local variable is fed by exactly the output that the
+// Set was made for.
+export function checkSetters(nodes, setters, copies = new Map())
+{
+	for (const [setter, want] of setters)
+	{
+		if (!nodes.has(setter))
+		{
+			throw new McpError(`the Set node ${setter} is gone`, 'tool');
+		}
+		const got = dataSource(nodes, setter, nodes.get(setter).ins.findIndex((pin) => !isExec(pin)));
+		if (got === null || (copies.get(got[0]) ?? got[0]) !== want[0] || got[1] !== want[1])
+		{
+			const found = got === null ? 'nothing' : `${got[0]}.${got[1]}`;
+			throw new McpError(`the Set node ${setter} stores ${found}, wanted ${want[0]}.${want[1]}`, 'tool');
+		}
+	}
 }
 
 // Raises McpError that lists every connection that is missing or new.
@@ -578,7 +614,8 @@ class Planner
 				const w = net[0];
 				direct.push(w);
 				fixed.push(w);
-				const advice = this.func ? 'use --locals' : 'move this part into a function';
+				const advice = this.func ? 'with 2 or more consumers --locals keeps it in a variable'
+					: 'move this part into a function';
 				this.report.push(`no lane within one band below for ${w.i}.${this.nodes.get(w.i).outs[w.oi].name} -> ` +
 					`${w.j}.${this.nodes.get(w.j).ins[w.idx].name}: kept direct, ${advice}`);
 				continue;
@@ -705,14 +742,13 @@ async function knotType(graph)
 	return knotIds[0];
 }
 
-// The [node id, output index] of every data wire that finds no lane within the limit, and the report lines. Nothing is
-// written.
+// The [node id, output index] of every data wire that finds no lane within the limit. Nothing is written.
 export async function failedSources(nodes, G)
 {
 	const planner = new Planner(nodes, G, await execDrops(null, nodes, G, true, true));
 	const [, direct] = planner.plan();
 	const unique = new Map(direct.map((w) => [sourceKey(w.src), w.src]));
-	return [sortedBy(unique.values(), (src) => src), planner.report];
+	return sortedBy(unique.values(), (src) => src);
 }
 
 export async function add(graph, nodes, G, dry = false)

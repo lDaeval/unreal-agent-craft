@@ -12,7 +12,8 @@
 // (dedupe.mjs), spreads the nodes so their texts do not overlap, measures the real node sizes and pin heights in the
 // editor, computes the layout of graph_layout2.mjs, moves the nodes, and routes the long wires along lanes (knots.mjs).
 // It optionally saves a screenshot. The order is always: strip, copies, layout, (locals), move, lanes; a failure on the
-// way still ends in the lanes, and the set of connections is compared before and after (a difference raises).
+// way still ends in the lanes (after a whole-graph layout), and the set of connections is compared before and after
+// (a difference raises).
 // --locals keeps an output of an impure node whose wire finds no lane in a local variable (dedupe.mjs), then lays out
 // again.
 // --measured does the same without the editor window: the geometry comes from a JSON file { node id: geometry } (a
@@ -110,9 +111,10 @@ function windowLayout(window, graphName)
 	};
 }
 
-// strip -> copies -> layout -> (locals for the wires that find no lane, copies, layout) -> move -> lanes. The lanes are
-// made even when a step before failed; the connections before and after must be the same set. With dry nothing is
-// written and the plan is printed. Returns the geometry.
+// strip -> copies -> layout -> (locals for the wires that find no lane, copies, layout) -> move -> lanes. When a step
+// fails, the whole graph is still laid out (estimated sizes for nodes without measured geometry) and only then routed;
+// lanes are never routed over nodes that were not laid out. The connections before and after must be the same set.
+// With dry nothing is written and the plan is printed. Returns the geometry.
 async function run(graph, layOut, dry = false, locals = false)
 {
 	let nodes = await load(graph);
@@ -125,17 +127,17 @@ async function run(graph, layOut, dry = false, locals = false)
 	{
 		nodes = knots.bypass(nodes);
 	}
-	const original = new Map([...nodes].map(([id, node]) => [id, node.pos]));
 	const mapping = new Mapping();
 	let geom = new Map();
 	let error = null;
+	let laid = false;
 	try
 	{
 		if (!dry && (await knots.strip(nodes)))
 		{
 			nodes = await load(graph);
 		}
-		await dedupeNodes(graph, nodes, { dry, trustPositions: false, locals: false, mapping, hints: !locals });
+		await dedupeNodes(graph, nodes, { dry, trustPositions: false, locals: false, mapping, localsHint: !locals });
 		if (!dry)
 		{
 			nodes = await load(graph);
@@ -148,7 +150,7 @@ async function run(graph, layOut, dry = false, locals = false)
 			{
 				nodes.get(id).pos = position;
 			}
-			const [sources] = await knots.failedSources(nodes, new Geometry(nodes, geom));
+			const sources = await knots.failedSources(nodes, new Geometry(nodes, geom));
 			const failed = sources.filter(([id]) => hasExec(nodes.get(id)));
 			if (failed.length > 0)
 			{
@@ -174,6 +176,7 @@ async function run(graph, layOut, dry = false, locals = false)
 		{
 			await move(nodes, positions);
 		}
+		laid = true;
 	}
 	catch (caught)
 	{
@@ -182,26 +185,23 @@ async function run(graph, layOut, dry = false, locals = false)
 		{
 			try
 			{
-				const restore = new Map([...original].filter(([id]) => nodes.has(id)));
-				await move(nodes, restore);
+				nodes = await load(graph);
+				await move(nodes, layout(nodes, new Map([...geom].filter(([id]) => nodes.has(id)))));
+				laid = true;
 			}
-			catch (restoreError)
+			catch (fallbackError)
 			{
-				if (!(restoreError instanceof McpError))
-				{
-					throw restoreError;
-				}
-				console.log(`  positions not restored: ${restoreError.message}`);
+				console.log(`  the fallback layout failed, no lanes: ${fallbackError.message}`);
 			}
 		}
 	}
 	try
 	{
-		if (dry)
+		if (laid && dry)
 		{
 			await knots.add(graph, nodes, new Geometry(nodes, geom), true);
 		}
-		else
+		else if (laid)
 		{
 			await route(graph, geom);
 		}
@@ -215,6 +215,7 @@ async function run(graph, layOut, dry = false, locals = false)
 	{
 		knots.compareConnections(
 			before, knots.connectionSet(after, mapping.copies, mapping.getters, mapping.setters));
+		knots.checkSetters(after, mapping.setters, mapping.copies);
 		console.log(`  connections unchanged: ${before.size}`);
 	}
 	catch (caught)
