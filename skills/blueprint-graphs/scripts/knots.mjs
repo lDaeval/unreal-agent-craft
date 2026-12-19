@@ -18,6 +18,7 @@ import { isExec, pinRef, shortOf, write } from './graph_model.mjs';
 import {
 	KNOT_DISTANCE, KNOT_HALF, KNOT_PIN_Y, curve, isKnot, polylinesCross, segmentHits, wiresCross,
 } from './graph_lint.mjs';
+import { LANE_DROP } from './graph_layout2.mjs';
 import { compare, fmtInt, pyRound, sortedBy } from './graph_util.mjs';
 
 export { McpError, write };
@@ -25,8 +26,6 @@ export { McpError, write };
 const KNOT_TYPE = 'AddRerouteNode...';
 const knotIds = [];
 const TRACK_SPACING = 26;
-// Distance from the source pin to the reroute node a branch-lane exec wire drops through.
-const LANE_DROP = 25;
 const GRID = 16;
 // A lane keeps this far from the straight exec wires.
 const EXEC_MARGIN = 12;

@@ -13,10 +13,27 @@ import {
 import { pyRound } from './graph_util.mjs';
 
 const GAP = 30;
-const EXEC_GAP = 50;
+export const EXEC_GAP = 50;
 const LANE_GAP = 70;
 const CLEAR = 8;
 const VGAP = 12;
+// Distance from an exec output pin to the reroute node that a branch-lane exec wire drops through (see knots).
+export const LANE_DROP = 25;
+export const KNOT_HALF = 8;
+const CORRIDOR_MARGIN = 8;
+const WIRE_INSET = 6;
+const DEFAULT_EVENT = /\|(?:Receive|Event)?(?:BeginPlay|ActorBeginOverlap|Tick)$/;
+
+// The top-left corner of the column the entry nodes (events, function entry) stand in: the top-most default event or
+// function entry of the graph as it is now; [0, 0] without one.
+function columnOrigin(nodes)
+{
+	const found = [...nodes.values()].filter((node) => node.id.startsWith('K2Node_FunctionEntry') ||
+		(node.id.startsWith('K2Node_Event') && DEFAULT_EVENT.test(node.type)));
+	found.sort((a, b) => a.pos[1] - b.pos[1] || a.pos[0] - b.pos[0]);
+	return found.length > 0 ? [found[0].pos[0], found[0].pos[1]] : [0.0, 0.0];
+}
+const MAX_SHIFTS = 100;
 
 // Measured geometry of one node: { w, h, hdr, rows, compact }. geom is a Map from node id to it.
 export class Geometry
@@ -108,15 +125,56 @@ export class Geometry
 	}
 }
 
+// Whether the segment p-q passes through the rect [x0, y0, x1, y1] (slab test).
+function segmentInRect(p, q, [x0, y0, x1, y1])
+{
+	let enter = 0.0;
+	let leave = 1.0;
+	for (const [from, to, low, high] of [[p[0], q[0], x0, x1], [p[1], q[1], y0, y1]])
+	{
+		const delta = to - from;
+		if (delta === 0)
+		{
+			if (from < low || from > high)
+			{
+				return false;
+			}
+			continue;
+		}
+		const a = (low - from) / delta;
+		const b = (high - from) / delta;
+		enter = Math.max(enter, Math.min(a, b));
+		leave = Math.min(leave, Math.max(a, b));
+	}
+	return enter <= leave;
+}
+
 export function layout(nodes, geom)
 {
 	const G = new Geometry(nodes, geom);
 	const execIds = [...nodes].filter(([, node]) => hasExec(node)).map(([id]) => id);
+	const [originX, originY] = columnOrigin(nodes);
 
 	const execChildren = (id) =>
 	{
 		const result = [];
 		for (const pin of nodes.get(id).outs)
+		{
+			if (isExec(pin))
+			{
+				for (const connected of pin.connected_pins)
+				{
+					result.push(idOf(connected.node.refPath));
+				}
+			}
+		}
+		return result;
+	};
+
+	const execParents = (id) =>
+	{
+		const result = [];
+		for (const pin of nodes.get(id).ins)
 		{
 			if (isExec(pin))
 			{
@@ -296,21 +354,117 @@ export function layout(nodes, geom)
 		return [items, box];
 	};
 
-	const overlaps = (items) =>
+	// A branch-lane exec wire drops through a reroute node right of its source pin: nothing may stand in that strip,
+	// which runs from the pin down to the bottom of the graph. Returns [x0, y0, x1, y1, target id] per side output.
+	const corridors = () =>
 	{
+		const result = [];
+		for (const id of execIds)
+		{
+			if (!rects.has(id))
+			{
+				continue;
+			}
+			const [x, y] = pos.get(id);
+			let main = true;
+			nodes.get(id).outs.forEach((pin, k) =>
+			{
+				if (!isExec(pin) || pin.connected_pins.length === 0)
+				{
+					return;
+				}
+				if (main)
+				{
+					main = false;
+					return;
+				}
+				const left = x + G.w(id);
+				const row = y + G.execRow(id, 'out', k);
+				result.push([left, row, left + LANE_DROP + 2 * KNOT_HALF + CORRIDOR_MARGIN, Infinity,
+					idOf(pin.connected_pins[0].node.refPath)]);
+			});
+		}
+		return result;
+	};
+
+	// The data wires between placed nodes, each as the straight segment between its pins.
+	const wires = () =>
+	{
+		const result = [];
+		for (const id of rects.keys())
+		{
+			const [x, y] = pos.get(id);
+			nodes.get(id).outs.forEach((pin, k) =>
+			{
+				if (isExec(pin))
+				{
+					return;
+				}
+				for (const connected of pin.connected_pins)
+				{
+					const target = idOf(connected.node.refPath);
+					if (rects.has(target))
+					{
+						const [tx, ty] = pos.get(target);
+						result.push([[x + G.w(id), y + G.row(id, 'out', k)],
+							[tx, ty + G.row(target, 'in', connected.index_id)]]);
+					}
+				}
+			});
+		}
+		return result;
+	};
+
+	// The shift to the right that clears the worst overlap of items with the placed rects, the drop corridors and the
+	// placed data wires, or null without overlap.
+	const clearance = (items) =>
+	{
+		let need = null;
+		const strips = corridors();
+		const lines = wires();
 		for (const [n, x, y] of items)
 		{
 			const w = G.w(n);
 			const h = G.h(n);
+			if (x < originX)
+			{
+				need = Math.max(need ?? 0, Math.ceil(originX - x));
+			}
+			for (const pin of nodes.get(n).ins)
+			{
+				for (const connected of isExec(pin) ? [] : pin.connected_pins)
+				{
+					const source = idOf(connected.node.refPath);
+					const right = rects.has(source) ? rects.get(source)[0] + rects.get(source)[2] : -Infinity;
+					if (x < right + CORRIDOR_MARGIN)
+					{
+						need = Math.max(need ?? 0, Math.ceil(right + CORRIDOR_MARGIN - x));
+					}
+				}
+			}
 			for (const [rx, ry, rw, rh] of rects.values())
 			{
 				if (!(x + w + 8 <= rx || rx + rw + 8 <= x || y + h + 8 <= ry || ry + rh + 8 <= y))
 				{
-					return rx + rw;
+					need = Math.max(need ?? 0, Math.ceil(rx + rw + 8 - x));
+				}
+			}
+			for (const [sx0, sy0, sx1, sy1, target] of strips)
+			{
+				if (n !== target && x < sx1 && sx0 < x + w && y + h > sy0 && y < sy1)
+				{
+					need = Math.max(need ?? 0, Math.ceil(sx1 - x));
+				}
+			}
+			for (const [p, q] of lines)
+			{
+				if (segmentInRect(p, q, [x + WIRE_INSET, y + WIRE_INSET, x + w - WIRE_INSET, y + h - WIRE_INSET]))
+				{
+					need = Math.max(need ?? 0, Math.ceil(Math.max(p[0], q[0]) + 8 - x));
 				}
 			}
 		}
-		return null;
+		return need;
 	};
 
 	// Places the parameter trees of exec node id (already in pos). Returns the absolute items.
@@ -363,7 +517,7 @@ export function layout(nodes, geom)
 
 	const returns = [];
 
-	const placeChain = (first, lineStart, x0) =>
+	const placeChain = (first, lineStart, x0, free = false) =>
 	{
 		const path = [];
 		const sides = [];
@@ -397,21 +551,29 @@ export function layout(nodes, geom)
 			pos.set(id, [x, y]);
 			let items = placeParams(id, line + CLEAR);
 			// Expand the node ahead of its parameters (Blueprint Assist: bExpandNodesAheadOfParameters): the whole
-			// group moves right until its trees clear everything placed before. An entry without an exec input (an
-			// event) stays in the shared event column.
+			// group moves right only as far as its trees need to clear everything placed before, so they may sit under
+			// the previous node. The first node of a chain keeps its trees right of the chain start, except a Return,
+			// which stands in the drop column of its wire. An entry without an exec input (an event) stays in the
+			// shared event column.
 			const anchored = previous === null && !nodes.get(id).ins.some(isExec);
 			if (items.length > 0 && !anchored)
 			{
-				let delta = Math.max(0.0, bound - Math.min(...items.map(([, ix]) => ix)));
-				for (let attempt = 0; attempt < 40; attempt++)
+				const leftmost = Math.min(...items.map(([, ix]) => ix));
+				let delta = previous === null && !free ? Math.max(0.0, bound - leftmost) : 0.0;
+				for (let attempt = 0; ; attempt++)
 				{
+					if (attempt === MAX_SHIFTS)
+					{
+						throw new Error(`no free place for ${id} and its parameters after ${MAX_SHIFTS} shifts`);
+					}
 					const moved = items.map(([n, ix, iy]) => [n, ix + delta, iy]);
 					moved.push([id, x + delta, y]);
-					if (overlaps(moved) === null)
+					const need = clearance(moved);
+					if (need === null)
 					{
 						break;
 					}
-					delta += 10;
+					delta += need;
 				}
 				x += delta;
 				pos.set(id, [x, y]);
@@ -443,14 +605,14 @@ export function layout(nodes, geom)
 		return bottom;
 	};
 
-	let top = 0.0;
+	let top = originY;
 	for (const entry of entries)
 	{
 		if (pos.has(entry))
 		{
 			continue;
 		}
-		top = placeChain(entry, top + execOff(entry), 0) + LANE_GAP;
+		top = placeChain(entry, top + execOff(entry), originX) + LANE_GAP;
 	}
 	for (const result of returns)
 	{
@@ -458,24 +620,27 @@ export function layout(nodes, geom)
 		{
 			continue;
 		}
-		const right = Math.max(...[...rects.values()].map(([x, , w]) => x + w));
+		const dropRight = Math.max(...execParents(result).filter((id) => pos.has(id))
+			.map((id) => pos.get(id)[0] + G.w(id)));
 		const below = Math.max(...[...rects.values()].map(([, y, , h]) => y + h));
-		placeChain(result, below + LANE_GAP + execOff(result), right + EXEC_GAP);
+		const dropColumn = dropRight + LANE_DROP + 2 * KNOT_HALF + EXEC_GAP;
+		placeChain(result, below + LANE_GAP + execOff(result), dropColumn, true);
 	}
 	top = Math.max(top, ...[...rects.values()].map(([, y, , h]) => y + h + LANE_GAP));
 	for (const id of nodes.keys())
 	{
 		if (!pos.has(id))
 		{
-			pos.set(id, [0, top]);
+			pos.set(id, [originX, top]);
 			top += G.h(id) + 20;
 		}
 	}
-	const minX = Math.min(...[...pos.values()].map(([x]) => x));
+	const shift = entries.length > 0 && pos.has(entries[0])
+		? [originX - pos.get(entries[0])[0], originY - pos.get(entries[0])[1]] : [0.0, 0.0];
 	const result = new Map();
 	for (const [id, [x, y]] of pos)
 	{
-		result.set(id, [pyRound(x - minX), pyRound(y)]);
+		result.set(id, [pyRound(x + shift[0]), pyRound(y + shift[1])]);
 	}
 	return result;
 }

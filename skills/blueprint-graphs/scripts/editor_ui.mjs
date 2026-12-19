@@ -4,8 +4,7 @@
 // first asset editor; look it up with windows() when it differs). Never run it while the user is working in that
 // editor: it clicks and presses keys. relayout.mjs uses it only without --measured.
 
-import fs from 'node:fs';
-import { call, callRaw, textOf } from '../../../mcp/ue_mcp.mjs';
+import { call } from '../../../mcp/ue_mcp.mjs';
 import { sleep, splitLines } from './graph_util.mjs';
 
 const TOOLSET = 'SlateInspectorToolset.SlateInspectorToolset';
@@ -20,22 +19,6 @@ export function slate(tool, args = {})
 export async function snapshot(ref, depth = 5)
 {
 	return splitLines(await slate('Snapshot', { ref, maxDepth: depth }));
-}
-
-export async function screenshot(ref, file)
-{
-	const result = await callRaw(TOOLSET, 'Screenshot', { ref });
-	let data;
-	const image = (result.content ?? []).find((item) => item.type === 'image');
-	if (image)
-	{
-		data = image.data;
-	}
-	else
-	{
-		data = JSON.parse(textOf(result)).returnValue.data;
-	}
-	fs.writeFileSync(file, Buffer.from(data, 'base64'));
 }
 
 export function refOf(line)

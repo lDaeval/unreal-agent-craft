@@ -6,8 +6,16 @@
 //
 // measure(nodes, snapshotLines, panel) -> Map<node id, { w, h, hdr, rows: [pin row centre offsets], compact }>, plus
 // the keys "_scale" and "_matched".
+//
+// GeomCache keeps measured geometry by node signature (type id plus the ordered pin names and directions) in a JSON
+// file, so a node that was never measured in this graph (a copy, a new variable node) still gets its real height and
+// pin rows. resolveGeometry(nodes, measured, cache) -> [Map<node id, geometry>, ids that stay estimated].
 
 // Slate reports widget positions in screen pixels (graph units * zoom * DPI) but widget sizes in graph units.
+
+import fs from 'node:fs';
+import { isExec, width } from './graph_model.mjs';
+import { readJson } from './graph_util.mjs';
 
 const BODY = /^image \[pos=(-?\d+),(-?\d+) size=(\d+),(\d+)\]/;
 const TEXT = /^text (?:"[^"]*" )?\[pos=(-?\d+),(-?\d+) size=(\d+),(\d+)\]/;
@@ -214,4 +222,89 @@ export function measure(nodes, lines, panel = DEFAULT_PANEL)
 	result.set('_scale', scale);
 	result.set('_matched', match.size);
 	return result;
+}
+
+export function signature(node)
+{
+	return [node.type, ...node.ins.map((pin) => `i:${pin.name}`), ...node.outs.map((pin) => `o:${pin.name}`)]
+		.join('\u0001');
+}
+
+// What the width of a node depends on besides its signature: the default value of every unwired data input.
+function defaultValues(node)
+{
+	return node.ins.map((pin) => (isExec(pin) || pin.connected_pins.length > 0 ? '' : String(pin.value ?? '')));
+}
+
+export class GeomCache
+{
+	constructor(file = null)
+	{
+		this.file = file;
+		this.entries = new Map();
+		if (file !== null && fs.existsSync(file))
+		{
+			for (const [key, entry] of Object.entries(readJson(file)))
+			{
+				this.entries.set(key, entry);
+			}
+		}
+	}
+
+	get size()
+	{
+		return this.entries.size;
+	}
+
+	learn(node, geometry)
+	{
+		this.entries.set(signature(node), { ...geometry, defaults: defaultValues(node) });
+	}
+
+	// The cached geometry of a node of the same signature. Height and pin rows are always taken; the width only when
+	// the input defaults are the same, else the larger of the cached width and the estimate.
+	lookup(node)
+	{
+		const entry = this.entries.get(signature(node));
+		if (entry === undefined)
+		{
+			return undefined;
+		}
+		const same = JSON.stringify(entry.defaults) === JSON.stringify(defaultValues(node));
+		const { defaults, ...geometry } = entry;
+		return { ...geometry, w: same ? entry.w : Math.max(entry.w, width(node)) };
+	}
+
+	save()
+	{
+		if (this.file !== null)
+		{
+			fs.writeFileSync(this.file, JSON.stringify(Object.fromEntries(this.entries)));
+		}
+	}
+}
+
+// Measured geometry by id first, then the cache by signature; the nodes found in neither are estimated.
+export function resolveGeometry(nodes, measured, cache = null)
+{
+	const geom = new Map();
+	const estimated = [];
+	for (const [id, node] of nodes)
+	{
+		if (id.startsWith('K2Node_Knot'))
+		{
+			continue;
+		}
+		const own = measured.get(id);
+		const found = own ?? cache?.lookup(node);
+		if (found)
+		{
+			geom.set(id, found);
+		}
+		else
+		{
+			estimated.push(id);
+		}
+	}
+	return [geom, estimated];
 }

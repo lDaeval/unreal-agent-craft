@@ -5,24 +5,41 @@
 //   node graph_lint.mjs <blueprint object path>            # every graph of the Blueprint
 //
 // A graph path looks like /Game/Folder/BP_Name.BP_Name:FunctionName. Exit code 1 when anything is found.
-// Without --geom the sizes of the nodes are estimates, so overlap findings can be off by a few units; always confirm
-// the result with a screenshot as well. --geom takes a JSON file { node id: { w, h, hdr, rows, compact } } of
-// measured geometry (graph_geom.measure); nodes missing from it fall back to the estimate.
+// Without --geom the sizes of the nodes are estimates, so overlap and gap findings can be off by a few units.
+// --geom takes a JSON file { node id: { w, h, hdr, rows, compact } } of measured geometry (graph_geom.measure); nodes
+// missing from it fall back to the estimate.
+// --geom-cache <file> adds the geometry of a GeomCache (graph_geom.mjs) for the nodes the geometry file lacks. A node
+// with neither is estimated: exec wires that touch one are not checked for level; the notes (estimated geometry, exec
+// wires unchecked) are printed but are not findings. An exec wire between two nodes (reroute nodes excluded) whose pin
+// rows differ by more than 2 units is "not level".
+// Empty space and empty links: an empty gap (no node, reroute nodes included) wider than twice the layout's gap between
+// exec nodes, along X over the whole graph, along Y inside a stack of nodes that overlap in X (a reroute node on an
+// exec wire is left out: it sits in the Return lane by design), and along a row (a node and the nearest node right of
+// it at the same height); a reroute node without input or output, a reroute chain that reaches no node, a pure node
+// whose outputs feed nothing, an exec node that nothing calls, and a local variable of the function that no getter
+// reads.
 
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpError } from '../../../mcp/ue_mcp.mjs';
-import { Geometry } from './graph_layout2.mjs';
+import { EXEC_GAP, Geometry, KNOT_HALF } from './graph_layout2.mjs';
 import {
-	graphsOf, hasExec, height, idOf, isExec, load, pinIn, pinOut, shortOf, width,
+	graphsOf, hasExec, height, idOf, isExec, load, pinIn, pinOut, shortOf, width, write,
 } from './graph_model.mjs';
-import { fmtInt, readJson, startsWithAny, takeValue } from './graph_util.mjs';
+import { GeomCache, resolveGeometry } from './graph_geom.mjs';
+import { fmtInt, readJson, sortedBy, startsWithAny, takeValue } from './graph_util.mjs';
 
 export const MAX_DATA_WIRE = 600;
 export const MAX_EXEC_NODES = 5;
 // Blueprint Assist KnotNodeDistanceThreshold: shorter data wires get no reroute nodes (exec wires always do).
 export const KNOT_DISTANCE = 250;
-export const KNOT_HALF = 8;
+// An empty strip between nodes wider than this is a hole: twice the gap that the layout leaves between exec nodes.
+export const EMPTY_GAP = 2 * EXEC_GAP;
+// Two nodes are in one row when their Y ranges overlap, give or take this much.
+const ROW_TOLERANCE = 8;
+// Exec pins of one wire may differ by this much in height.
+const LEVEL_TOLERANCE = 2;
+export { KNOT_HALF };
 // A reroute node draws its pin this far below its position.
 export const KNOT_PIN_Y = 17;
 const CHEAP_NODES = ['K2Node_VariableGet', 'K2Node_Self', 'K2Node_GetArrayItem', 'K2Node_PromotableOperator',
@@ -85,6 +102,11 @@ export class Metrics
 			geometry = new Geometry(nodes, measured);
 		}
 		this.geometry = geometry;
+	}
+
+	isEstimated(id)
+	{
+		return !isKnot(id) && !(this.geometry && this.geometry.geom.has(id));
 	}
 
 	w(id)
@@ -300,7 +322,62 @@ function finalConsumers(nodes, id, outIndex)
 	return result;
 }
 
-export function lint(graph, nodes, geometry)
+// [first id, second id, gap] of every empty strip wider than EMPTY_GAP between rectangles, along X (axis 0) or Y
+// (axis 1).
+function emptyStrips(rects, ids, axis)
+{
+	const found = [];
+	let reach = null;
+	for (const id of sortedBy(ids, (key) => rects.get(key)[axis]))
+	{
+		const rect = rects.get(id);
+		if (reach !== null && rect[axis] - rects.get(reach)[axis + 2] > EMPTY_GAP)
+		{
+			found.push([reach, id, rect[axis] - rects.get(reach)[axis + 2]]);
+		}
+		if (reach === null || rect[axis + 2] > rects.get(reach)[axis + 2])
+		{
+			reach = id;
+		}
+	}
+	return found;
+}
+
+// The nodes grouped into stacks: nodes whose X ranges overlap, directly or through other nodes.
+function stacksOf(rects, ids)
+{
+	const stacks = [];
+	let right = -Infinity;
+	for (const id of sortedBy(ids, (key) => rects.get(key)[0]))
+	{
+		const rect = rects.get(id);
+		if (stacks.length === 0 || rect[0] >= right)
+		{
+			stacks.push([]);
+			right = -Infinity;
+		}
+		stacks.at(-1).push(id);
+		right = Math.max(right, rect[2]);
+	}
+	return stacks;
+}
+
+function reachesNode(nodes, id, seen = new Set())
+{
+	if (seen.has(id))
+	{
+		return false;
+	}
+	seen.add(id);
+	return nodes.get(id).outs[0].connected_pins.some((connected) =>
+	{
+		const target = idOf(connected.node.refPath);
+		return nodes.has(target) && (!isKnot(target) || reachesNode(nodes, target, seen));
+	});
+}
+
+// Findings about the graph as a whole. locals: the names of the local variables of the function, when known.
+export function lint(graph, nodes, geometry, locals = undefined)
 {
 	const out = [];
 	const metrics = new Metrics(nodes, geometry);
@@ -320,13 +397,129 @@ export function lint(graph, nodes, geometry)
 		}
 	}
 
+	const estimated = new Set(ids.filter((id) => metrics.isEstimated(id)));
+	let unchecked = 0;
+	for (const id of ids.filter((key) => !isKnot(key)))
+	{
+		nodes.get(id).outs.forEach((pin, outIndex) =>
+		{
+			if (!isExec(pin))
+			{
+				return;
+			}
+			for (const connected of pin.connected_pins)
+			{
+				const target = idOf(connected.node.refPath);
+				if (!nodes.has(target) || isKnot(target))
+				{
+					continue;
+				}
+				if (estimated.has(id) || estimated.has(target))
+				{
+					unchecked++;
+					continue;
+				}
+				const dy = Math.round((pos.get(id)[1] + metrics.geometry.execRow(id, 'out', outIndex)) -
+					(pos.get(target)[1] + metrics.geometry.execRow(target, 'in', connected.index_id)));
+				if (Math.abs(dy) > LEVEL_TOLERANCE)
+				{
+					out.push(`exec wire not level: ${id}.${pin.name} -> ${target} dy ${dy}`);
+				}
+			}
+		});
+	}
+	out.notes = [];
+	if (estimated.size > 0)
+	{
+		out.notes.push(`estimated geometry: ${estimated.size} nodes (${[...estimated].join(', ')})`);
+	}
+	if (unchecked > 0)
+	{
+		out.notes.push(`exec wires unchecked: ${unchecked}`);
+	}
+
+	const reported = new Set();
+	for (const [left, right, gap] of emptyStrips(rects, ids, 0))
+	{
+		reported.add(`${left}\u0001${right}`);
+		out.push(`empty gap of ${fmtInt(gap)} units between ${shortName(left)} and ${shortName(right)}`);
+	}
+	for (const id of ids.filter((key) => !isKnot(key)))
+	{
+		const rect = rects.get(id);
+		const inRow = ids.filter((other) =>
+		{
+			const next = rects.get(other);
+			return other !== id && next[0] >= rect[2] && next[1] < rect[3] + ROW_TOLERANCE &&
+				next[3] > rect[1] - ROW_TOLERANCE;
+		});
+		const nearest = sortedBy(inRow, (other) => rects.get(other)[0])[0];
+		if (nearest === undefined || reported.has(`${id}\u0001${nearest}`))
+		{
+			continue;
+		}
+		const gap = rects.get(nearest)[0] - rect[2];
+		if (gap > EMPTY_GAP)
+		{
+			out.push(`empty row gap of ${fmtInt(gap)} units right of ${shortName(id)} before ${shortName(nearest)}`);
+		}
+	}
+	const execKnot = (id) => isKnot(id) && (isExec(nodes.get(id).ins[0]) || isExec(nodes.get(id).outs[0]));
+	for (const stack of stacksOf(rects, ids.filter((id) => !execKnot(id))))
+	{
+		for (const [upper, lower, gap] of emptyStrips(rects, stack, 1))
+		{
+			out.push(`empty vertical gap of ${fmtInt(gap)} units between ${shortName(upper)} and ${shortName(lower)}`);
+		}
+	}
+
+	for (const id of ids)
+	{
+		const node = nodes.get(id);
+		if (isKnot(id))
+		{
+			if (node.ins[0].connected_pins.length === 0)
+			{
+				out.push(`reroute node has no input: ${id}`);
+			}
+			if (node.outs[0].connected_pins.length === 0)
+			{
+				out.push(`reroute node has no output: ${id}`);
+			}
+			else if (!reachesNode(nodes, id))
+			{
+				out.push(`reroute chain ends nowhere: ${id}`);
+			}
+		}
+		else if (!hasExec(node) && node.outs.length > 0 && !id.startsWith('K2Node_Comment') &&
+			node.outs.every((pin) => pin.connected_pins.length === 0))
+		{
+			out.push(`pure node feeds nothing: ${shortName(id)}`);
+		}
+	}
+	if (locals)
+	{
+		const read = new Set();
+		for (const [id, node] of nodes)
+		{
+			if (id.startsWith('K2Node_VariableGet'))
+			{
+				node.outs.forEach((pin) => read.add(pin.name));
+			}
+		}
+		for (const name of locals.filter((local) => !read.has(local)))
+		{
+			out.push(`unused local variable ${name}: no getter in the graph`);
+		}
+	}
+
 	const execNodes = ids.filter((id) => hasExec(nodes.get(id)));
 	for (const id of execNodes)
 	{
 		const execIns = nodes.get(id).ins.filter(isExec);
 		if (execIns.length > 0 && !execIns.some((pin) => pin.connected_pins.length > 0))
 		{
-			out.push(`exec node is never called (execute pin not wired): ${shortName(id)}`);
+			out.push(`exec node is never called, dead code (execute pin not wired): ${shortName(id)}`);
 		}
 	}
 	const results = execNodes.filter((id) => nodes.get(id).type.includes('ReturnNode'));
@@ -335,7 +528,7 @@ export function lint(graph, nodes, geometry)
 		const resultX = pos.get(result)[0];
 		for (const id of ids)
 		{
-			if (id !== result && pos.get(id)[0] > resultX)
+			if (id !== result && pos.get(id)[0] > resultX && rects.get(id)[3] > rects.get(result)[1])
 			{
 				out.push(`right of Return: ${shortName(id)}`);
 			}
@@ -500,10 +693,31 @@ export function lint(graph, nodes, geometry)
 	return out;
 }
 
+// The local variables of a function graph; undefined for a graph that has none (an event graph).
+async function localsOf(graph)
+{
+	try
+	{
+		const blueprint = { refPath: graph.split(':')[0] };
+		return await write('list_variables', { blueprint, graph: { refPath: graph } });
+	}
+	catch (error)
+	{
+		if (!(error instanceof McpError))
+		{
+			throw error;
+		}
+		return undefined;
+	}
+}
+
 async function main(args)
 {
-	const [geomFile, rest] = takeValue(args, '--geom');
-	const geometry = geomFile ? readJson(geomFile) : undefined;
+	const [geomFile, withoutGeom] = takeValue(args, '--geom');
+	const [cacheFile, rest] = takeValue(withoutGeom, '--geom-cache');
+	const measured = new Map(Object.entries(geomFile ? readJson(geomFile) : {}).map(([id, value]) =>
+		[id, value && typeof value === 'object' ? value.geom ?? value : value]));
+	const cache = cacheFile ? new GeomCache(cacheFile) : null;
 	let total = 0;
 	for (const target of rest)
 	{
@@ -523,11 +737,16 @@ async function main(args)
 			{
 				continue;
 			}
-			const found = lint(graph, nodes, geometry);
+			const geometry = geomFile || cache ? resolveGeometry(nodes, measured, cache)[0] : undefined;
+			const found = lint(graph, nodes, geometry, await localsOf(graph));
 			console.log(`${graph.split(':').at(-1)}: ${found.length === 0 ? 'ok' : `${found.length} finding(s)`}`);
 			for (const finding of found)
 			{
 				console.log(`   ${finding}`);
+			}
+			for (const note of found.notes ?? [])
+			{
+				console.log(`   note: ${note}`);
 			}
 			total += found.length;
 		}

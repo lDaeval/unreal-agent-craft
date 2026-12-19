@@ -46,8 +46,8 @@ The user reads and maintains these graphs by hand; a correct but messy graph cos
 * Nodes created through MCP land on top of each other unless a position is given. Always pass `pos`, on the 16 px grid.
 * After the edit, read the node positions back (`get_node_infos`) and fix overlaps and crossings before reporting
   the work as done.
-* Then capture an image of the graph (the editor screenshot, or the Slate inspector `Screenshot` tool that
-  `scripts/editor_ui.mjs` wraps) and look at it. Positions can be correct while wires still run behind nodes.
+* Then run `graph_lint.mjs` with measured geometry (`--geom`) and fix every finding before reporting. Positions can
+  be correct while wires still run behind nodes, or empty gaps and dead links remain.
 * When re-laying out an existing graph, never merge duplicated getters back into one node: that undoes the user's
   own cleanup.
 
@@ -61,19 +61,25 @@ environment variable `UE_MCP_URL`. Run a script with `node <path to this reposit
 A graph path looks like `/Game/Folder/BP_Name.BP_Name:FunctionName`. They change assets in memory only; save the assets
 afterwards. Every write is checked (an error reply raises).
 
-* `relayout.mjs <Blueprint asset path> <graph name> [...] [--shot <dir>] [--locals]` - re-lays out graphs from the node
-  sizes measured in the open editor and can save a screenshot of each result. Needs the Blueprint editor maximised and
-  idle; it clicks and presses keys in that window, so never run it while someone works in the editor.
+* `relayout.mjs <Blueprint asset path> <graph name> [...] [--geom-out <dir>] [--locals]` - re-lays out graphs from the
+  node sizes measured in the open editor; `--geom-out` writes the measured geometry of each graph to a JSON file for
+  `graph_lint.mjs --geom`. Needs the Blueprint editor maximised and idle; it clicks and presses keys in that window,
+  so never run it while someone works in the editor.
   `relayout.mjs --measured <geometry json> <graph path> [--dry] [--locals]` does the same without the editor window
   (geometry from a JSON file, a copy uses the geometry of its original); `--dry` writes nothing and prints the copies,
-  lanes and reroute positions.
+  lanes and reroute positions. `--geom-cache <file>` (also on `graph_lint.mjs`) keeps measured geometry by node
+  signature (type id and pin names): a node without measured geometry takes its height and pin rows from the cache
+  (its width only when its input default values equal the cached node's, else the larger of cache and estimate), and
+  every measured node updates the file. Nothing is written unless the option points at a file.
   The run: remove reroute nodes, copy cheap pure chains for far consumers, lay out, (with `--locals` keep the outputs
   whose wire finds no lane in a local variable and lay out again), route lanes. Every move of nodes ends in the lane
   step. When a step fails, the whole graph is still laid out (estimated sizes for nodes without measured geometry)
   before the lanes; if that fails too, no lane is routed. The set of connections before and after (reroute nodes
   collapsed, copies mapped to their originals, local getters to their source pin, the value wire of every Set checked)
-  is compared: a difference raises. The layout puts the Return node of a side branch at the right end, below all
-  nodes; its exec wire drops through one reroute node and runs straight.
+  is compared: a difference raises. The layout keeps the entry nodes (events, function entry) in one column whose origin is
+  the top-most default event or function entry as it is now, and no node stands left of it. The Return node of a side
+  branch stands below all nodes in the drop column of its exec wire (right of the branch node's pin plus the drop
+  distance), its input tree may go under earlier nodes; the wire drops through one reroute node and runs straight.
 * `dedupe.mjs <graph path> [...] [--dry] [--locals]` - copies a cheap pure node (getter, literal, operator, array item,
   math, string and array library call) together with its cheap input chain for every consumer that is far from the
   nearest one. An input that is not cheap (a loop Index, a function input) is wired to the copy from the same source
@@ -98,10 +104,17 @@ afterwards. Every write is checked (an error reply raises).
   keeps that leg behind a node and is reported.
 * `literals.mjs <graph path> [...]` - replaces Make Literal nodes with default values on the pins they feed. A literal
   whose output feeds nothing is deleted.
-* `graph_lint.mjs <graph path or Blueprint object path> [...] [--geom <geometry json>]` - reports overlaps, long data
+* `graph_lint.mjs <graph path or Blueprint object path> [...] [--geom <geometry json>] [--geom-cache <file>]` - reports overlaps, long data
   wires, wires behind nodes, wire-wire crossings, a cheap pure node whose consumers are spread over more than 250 units,
-  and functions with too many exec nodes. Exit code 1 when it finds anything. Its node sizes are estimates unless
-  `--geom` gives measured geometry.
+  and functions with too many exec nodes. It also reports empty space and empty links: an empty gap wider than 100
+  units (twice the layout's exec gap) along X over the whole graph, along Y inside a stack of nodes that overlap in
+  X (an exec wire's reroute node is not counted), and along a row (a node and the nearest node right of it at the
+  same height); a reroute node without input or output, a reroute chain that reaches no node, a pure node whose
+  outputs feed nothing, an exec node that nothing calls (dead code), and a local variable of the function that no
+  getter reads. It reports an exec wire that is not level (pin rows differ by more than 2 units; reroute nodes
+  excluded). A node without measured or cached geometry is estimated: exec wires that touch it are not checked, and
+  the notes `estimated geometry` and `exec wires unchecked` list them (notes are not findings).
+  Exit code 1 when it finds anything. Its node sizes are estimates unless `--geom` gives measured geometry.
 * `graph_layout.mjs [--apply] <graph path or Blueprint object path> [...]` - plans positions from estimated sizes
   (prints them, or moves the nodes with `--apply`). `relayout.mjs` is the measured, better version.
 * Libraries, not run directly: `graph_model.mjs` (reads a graph, `write` for checked BlueprintTools calls, size

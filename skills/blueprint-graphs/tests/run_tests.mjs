@@ -1,5 +1,8 @@
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Fake, GRAPH, I, O, P, startServer } from './fake_editor.mjs';
 
 const SCRIPTS = process.env.SCRIPTS ?? path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
@@ -10,6 +13,8 @@ const dedupe = await import(`${base}dedupe.mjs`);
 const knots = await import(`${base}knots.mjs`);
 const relayout = await import(`${base}relayout.mjs`);
 const lint = await import(`${base}graph_lint.mjs`);
+const layout2 = await import(`${base}graph_layout2.mjs`);
+const geomModule = await import(`${base}graph_geom.mjs`);
 const model = await import(`${base}graph_model.mjs`);
 const { load } = model;
 
@@ -65,10 +70,10 @@ const isMcp = (error) => error instanceof knots.McpError;
 const nodesOf = () => load(GRAPH);
 const forceIndex = { trustPositions: false, locals: true, forced: [['K2Node_MacroInstance_1', 1]] };
 
-function foo(fk, name, x, extra = [])
+function foo(fk, name, x, extra = [], y = 0)
 {
 	fk.add(`K2Node_CallFunction_${name}`, x, [P('execute', 'Exec'), P('V'), ...extra], [P('then', 'Exec')],
-		'Utilities|Foo');
+		'Utilities|Foo', y);
 }
 
 function loopGraph(fk, xs = [500, 1000, 1500], sequence = false, entry = 'K2Node_FunctionEntry_0', pinType = 'Integer')
@@ -681,6 +686,411 @@ for (const [readback, want] of [['Utilities|Operators|Add', false], ['Math|Integ
 	[, out, err] = await quiet(() => relayout.relayoutMeasured(GRAPH, new Map(), false, true));
 	check(err === null && out.includes('connections unchanged'),
 		`pipeline --locals run: connection and Set check (${err})`);
+}
+
+// ---------------------------------------------------------------- empty gaps and empty links
+{
+	const box = { w: 100, h: 60, hdr: 24, rows: [44], compact: false };
+	const findings = async (fk, locals) => lint.lint(GRAPH, await nodesOf(),
+		Object.fromEntries([...fk.nodes.keys()].map((id) => [id, box])), locals);
+	const has = (list, text) => list.some((line) => line.includes(text));
+	const pair = (xB, yB = 0) =>
+	{
+		const fk = fresh();
+		fk.add('K2Node_FunctionEntry_0', 0, [], [P('then', 'Exec')], '|F');
+		foo(fk, 'A', xB, [], yB);
+		fk.wire('K2Node_FunctionEntry_0', 0, 'K2Node_CallFunction_A', 0);
+		return fk;
+	};
+
+	let fk = pair(300);
+	let list = await findings(fk);
+	check(has(list, 'empty gap of 200 units between K2Node_FunctionEntry_0') &&
+		has(list, 'and K2Node_CallFunction_A'), `gap X: 200 units between two nodes is reported`);
+	check(lint.EMPTY_GAP === 100, 'gap: the threshold is twice the layout exec gap');
+	for (const [x, want] of [[150, false], [200, false], [201, true]])
+	{
+		list = await findings(pair(x));
+		check(has(list, 'empty gap') === want,
+			`gap X: nodes ${x - 100} units apart ${want ? 'are' : 'are not'} reported`);
+	}
+	fk = pair(0, 260);
+	list = await findings(fk);
+	check(has(list, 'empty vertical gap of 200 units between'), 'gap Y: 200 units inside one stack is reported');
+	check(!has(await findings(pair(0, 100)), 'empty vertical gap'), 'gap Y: a 40 unit gap is not reported');
+	list = await findings(pair(150, 400));
+	check(!has(list, 'empty vertical gap') && !has(list, 'empty gap'),
+		'gap Y: nodes in separate columns are not one stack');
+	fk = pair(0, 260);
+	fk.add('K2Node_Knot_0', 0, [P('InputPin', 'Wildcard')], [P('OutputPin', 'Wildcard')], '|Knot', 140);
+	check(!has(await findings(fk), 'empty vertical gap'), 'gap Y: a reroute node counts as filling the gap');
+	fk = pair(0, 100);
+	fk.add('K2Node_Knot_0', 0, [P('InputPin', 'Exec')], [P('OutputPin', 'Exec')], '|Knot', 300);
+	list = await findings(fk);
+	check(!has(list, 'empty vertical gap'), `gap Y: an exec-lane reroute node below a stack is not reported (${list})`);
+	fk = pair(0, 100);
+	fk.add('K2Node_Knot_0', 0, [P('InputPin', 'Integer')], [P('OutputPin', 'Integer')], '|Knot', 300);
+	check(has(await findings(fk), 'empty vertical gap'),
+		'gap Y: a data-lane reroute node below a stack is still reported');
+	fk = pair(0, 100);
+	fk.add('K2Node_Knot_0', 0, [P('InputPin', 'Exec')], [P('OutputPin', 'Exec')], '|Knot', 150);
+	fk.add('K2Node_CallFunction_Z', 0, [P('execute', 'Exec')], [P('then', 'Exec')], 'Utilities|Foo', 500);
+	list = await findings(fk);
+	check(has(list, 'empty vertical gap of 340 units between K2Node_CallFunction_A (Foo) and K2Node_CallFunction_Z'),
+		'gap Y: a hole between two nodes is still reported when an exec-lane reroute node lies in it');
+
+	const rowGraph = (items) =>
+	{
+		const fk = fresh();
+		fk.add('K2Node_FunctionEntry_0', 0, [], [P('then', 'Exec')], '|F');
+		for (const [name, x, y] of items)
+		{
+			foo(fk, name, x, [], y);
+		}
+		return fk;
+	};
+	const rowGaps = async (fk) => (await findings(fk)).filter((line) => line.includes('empty row gap'));
+	const fillers = [['F1', 100, 200], ['F2', 200, 200]];
+	list = await findings(rowGraph([['A', 300, 0], ...fillers]));
+	check(!has(list, 'empty gap') && has(list, 'empty row gap of 200 units right of K2Node_FunctionEntry_0') &&
+		has(list, 'before K2Node_CallFunction_A'),
+		'row gap: a gap in one row is reported although lower nodes fill the X projection');
+	check((await rowGaps(rowGraph([['A', 300, 0], ['B', 150, 0], ...fillers]))).length === 0,
+		'row gap: a row filled by a node in between has no gap');
+	check((await rowGaps(rowGraph([['A', 200, 0], ...fillers]))).length === 0,
+		'row gap: exactly 100 units is not reported');
+	check((await rowGaps(rowGraph([['A', 300, 65], ...fillers]))).length === 1,
+		'row gap: a node 5 units below the row (within the tolerance) is in the row');
+	check((await rowGaps(rowGraph([['A', 300, 69], ...fillers]))).length === 0,
+		'row gap: a node 9 units below the row is not in the row');
+	list = await findings(rowGraph([['A', 300, 0]]));
+	check(has(list, 'empty gap of 200') && !has(list, 'empty row gap'),
+		'row gap: a pair that the X projection check reported is not reported again');
+	fk = rowGraph([['A', 400, 0], ...fillers]);
+	fk.add('K2Node_Knot_0', 300, [P('InputPin', 'Wildcard')], [P('OutputPin', 'Wildcard')], '|Knot', 20);
+	list = await rowGaps(fk);
+	check(list.length === 1 && list[0].includes('before K2Node_Knot_0'),
+		`row gap: a reroute node ends a row gap (${list})`);
+	fk = rowGraph([['A', 400, 0], ...fillers]);
+	fk.add('K2Node_Knot_0', 150, [P('InputPin', 'Wildcard')], [P('OutputPin', 'Wildcard')], '|Knot', 20);
+	list = await rowGaps(fk);
+	check(list.length === 0, `row gap: a reroute node fills a row and starts no gap (${list})`);
+
+	fk = fresh();
+	fk.add('K2Node_Knot_0', 0, [P('InputPin', 'Wildcard')], [P('OutputPin', 'Wildcard')], '|Knot');
+	fk.add('K2Node_Knot_1', 40, [P('InputPin', 'Wildcard')], [P('OutputPin', 'Wildcard')], '|Knot');
+	fk.wire('K2Node_Knot_0', 0, 'K2Node_Knot_1', 0);
+	list = await findings(fk);
+	check(has(list, 'reroute node has no input: K2Node_Knot_0') &&
+		has(list, 'reroute node has no output: K2Node_Knot_1') &&
+		has(list, 'reroute chain ends nowhere: K2Node_Knot_0'),
+		`knots: dead ends are reported: ${list.filter((line) => line.includes('reroute'))}`);
+	fk = fresh();
+	fk.add('K2Node_FunctionEntry_0', 0, [], [P('then', 'Exec')], '|F');
+	foo(fk, 'A', 150);
+	fk.add('K2Node_CallFunction_10', 0, [P('Value')], [P('ReturnValue')], 'Math|Integer|MakeLiteralInt', 100);
+	fk.add('K2Node_Knot_0', 60, [P('InputPin', 'Wildcard')], [P('OutputPin', 'Wildcard')], '|Knot', 100);
+	fk.wire('K2Node_FunctionEntry_0', 0, 'K2Node_CallFunction_A', 0);
+	fk.wire('K2Node_CallFunction_10', 0, 'K2Node_Knot_0', 0);
+	fk.wire('K2Node_Knot_0', 0, 'K2Node_CallFunction_A', 1);
+	list = await findings(fk);
+	check(!has(list, 'reroute') && !has(list, 'feeds nothing'), `knots: a wired reroute node and its source are fine`);
+
+	fk = fresh();
+	fk.add('K2Node_FunctionEntry_0', 0, [], [P('then', 'Exec')], '|F');
+	foo(fk, 'A', 150);
+	fk.wire('K2Node_FunctionEntry_0', 0, 'K2Node_CallFunction_A', 0);
+	fk.add('K2Node_CallFunction_10', 0, [P('Value')], [P('ReturnValue')], 'Math|Integer|MakeLiteralInt', 100);
+	list = await findings(fk);
+	check(has(list, 'pure node feeds nothing: K2Node_CallFunction_10'),
+		'pure: a literal that feeds nothing is reported');
+	check(!has(list, 'feeds nothing: K2Node_CallFunction_A') && !has(list, 'feeds nothing: K2Node_FunctionEntry_0'),
+		'pure: exec nodes are not pure nodes');
+	fk.wire('K2Node_CallFunction_10', 0, 'K2Node_CallFunction_A', 1);
+	check(!has(await findings(fk), 'feeds nothing'), 'pure: a literal that feeds a node is fine');
+
+	fk = fresh();
+	fk.add('K2Node_FunctionEntry_0', 0, [], [P('then', 'Exec')], '|F');
+	foo(fk, 'A', 150);
+	foo(fk, 'B', 300);
+	fk.wire('K2Node_FunctionEntry_0', 0, 'K2Node_CallFunction_A', 0);
+	list = await findings(fk);
+	const dead = (id) => `exec node is never called, dead code (execute pin not wired): ${id}`;
+	check(has(list, dead('K2Node_CallFunction_B')), 'dead code: an exec node that nothing calls is reported');
+	check(!has(list, dead('K2Node_CallFunction_A')) && !has(list, dead('K2Node_FunctionEntry_0')),
+		'dead code: a called node and the entry are fine');
+
+	fk = pair(150);
+	check(has(await findings(fk, ['Index']), 'unused local variable Index: no getter in the graph'),
+		'locals: a local variable without getter is reported');
+	fk.add('K2Node_VariableGet_0', 0, [], [P('Index')], '|GetIndex', 100);
+	check(!has(await findings(fk, ['Index']), 'unused local variable'),
+		'locals: a local variable with a getter is fine');
+	check(!has(await findings(pair(150)), 'unused local variable'),
+		'locals: without a list of locals nothing is reported');
+
+	const runLint = (args) => new Promise((resolve) =>
+	{
+		const child = spawn(process.execPath, [path.join(SCRIPTS, 'graph_lint.mjs'), ...args],
+			{ env: { ...process.env, UE_MCP_URL: url } });
+		let output = '';
+		child.stdout.on('data', (chunk) =>
+		{
+			output += chunk;
+		});
+		child.on('close', (code) => resolve([code, output]));
+	});
+	const geomFile = path.join(os.tmpdir(), `lint_geom_${process.pid}.json`);
+	fs.writeFileSync(geomFile, JSON.stringify(Object.fromEntries(
+		['K2Node_FunctionEntry_0', 'K2Node_CallFunction_A', 'K2Node_CallFunction_B'].map((id) => [id, box]))));
+	fk = pair(150);
+	foo(fk, 'B', 300);
+	fk.wire('K2Node_CallFunction_A', 0, 'K2Node_CallFunction_B', 0);
+	let [code, output] = await runLint([GRAPH, '--geom', geomFile]);
+	check(code === 0 && output.includes('F: ok'), `lint CLI: a clean graph exits 0 (${code}) ${output.trim()}`);
+	fk = pair(500);
+	fk.locals.push(['Idx', 'Integer']);
+	[code, output] = await runLint([GRAPH, '--geom', geomFile]);
+	check(code === 1 && output.includes('empty gap of 400 units') && output.includes('unused local variable Idx'),
+		`lint CLI: gap and unused local exit 1 (${code}) ${output.trim()}`);
+	fs.rmSync(geomFile);
+}
+
+// ---------------------------------------------------------------- compact parameter trees
+{
+	const box = { w: 100, h: 60, hdr: 24, rows: [44], compact: false };
+	const fk = fresh();
+	fk.add('K2Node_FunctionEntry_0', 0, [], [P('then', 'Exec')], '|F');
+	foo(fk, 'A', 150);
+	foo(fk, 'B', 300);
+	fk.wire('K2Node_FunctionEntry_0', 0, 'K2Node_CallFunction_A', 0);
+	fk.wire('K2Node_CallFunction_A', 0, 'K2Node_CallFunction_B', 0);
+	let consumer = ['K2Node_CallFunction_B', 1];
+	for (let depth = 1; depth <= 4; depth++)
+	{
+		const id = `K2Node_CallFunction_P${depth}`;
+		const leaf = `K2Node_CallFunction_Q${depth}`;
+		fk.add(id, 0, [P('A'), P('B')], [P('ReturnValue')], 'Utilities|Pure');
+		fk.add(leaf, 0, [], [P('ReturnValue')], 'Utilities|Leaf');
+		fk.wire(id, 0, consumer[0], consumer[1]);
+		fk.wire(leaf, 0, id, 1);
+		consumer = [id, 0];
+	}
+	fk.freeze();
+	const nodes = await nodesOf();
+	const geometry = new Map([...nodes.keys()].map((id) => [id, box]));
+	const placed = layout2.layout(nodes, geometry);
+	for (const [id, position] of placed)
+	{
+		nodes.get(id).pos = position;
+	}
+	const list = lint.lint(GRAPH, nodes, Object.fromEntries(geometry));
+	check(!list.some((line) => line.includes('empty row gap') || line.includes('empty gap')),
+		`compact: a deep tree after a short node leaves no gap (${list})`);
+	check(!list.some((line) => line.includes('overlap')), `compact: no overlapping nodes (${list})`);
+	const right = (id) => placed.get(id)[0] + box.w;
+	check(placed.get('K2Node_CallFunction_B')[0] >= right('K2Node_CallFunction_A') + layout2.EXEC_GAP,
+		'compact: the exec node keeps the exec gap to the previous exec node');
+	check(placed.get('K2Node_CallFunction_Q4')[0] < right('K2Node_CallFunction_A'),
+		'compact: the parameter tree reaches under the previous exec node');
+}
+
+// ---------------------------------------------------------------- drop corridors and placed wires
+{
+	const box = { w: 100, h: 60, hdr: 24, rows: [44, 74, 104], compact: false };
+	const tree = (fk, consumer, depth) =>
+	{
+		let target = consumer;
+		for (let level = 1; level <= depth; level++)
+		{
+			const id = `K2Node_CallFunction_P${level}`;
+			const leaf = `K2Node_CallFunction_Q${level}`;
+			fk.add(id, 0, [P('A'), P('B')], [P('ReturnValue')], 'Utilities|Pure');
+			fk.add(leaf, 0, [], [P('ReturnValue')], 'Utilities|Leaf');
+			fk.wire(id, 0, target[0], target[1]);
+			fk.wire(leaf, 0, id, 1);
+			target = [id, 0];
+		}
+	};
+	const geometryOf = (fk) => new Map([...fk.nodes.keys()].map((id) => [id, box]));
+
+	let fk = fresh();
+	fk.add('K2Node_FunctionEntry_0', 0, [], [P('then', 'Exec')], '|F');
+	fk.add('K2Node_CallFunction_L', 0, [P('execute', 'Exec')], [P('LoopBody', 'Exec'), P('Completed', 'Exec')],
+		'Utilities|Loop');
+	foo(fk, 'B', 0);
+	fk.add('K2Node_FunctionResult_0', 0, [P('execute', 'Exec')], [], '|Return');
+	fk.wire('K2Node_FunctionEntry_0', 0, 'K2Node_CallFunction_L', 0);
+	fk.wire('K2Node_CallFunction_L', 0, 'K2Node_CallFunction_B', 0);
+	fk.wire('K2Node_CallFunction_L', 1, 'K2Node_FunctionResult_0', 0);
+	tree(fk, ['K2Node_CallFunction_B', 1], 4);
+	fk.freeze();
+	let nodes = await nodesOf();
+	let placed = layout2.layout(nodes, geometryOf(fk));
+	const loopRight = placed.get('K2Node_CallFunction_L')[0] + box.w;
+	const strip = loopRight + layout2.LANE_DROP + 2 * layout2.KNOT_HALF + 8;
+	const inside = [...placed].filter(([id, [x, y]]) => !id.includes('_L') && !id.includes('Result') &&
+		!id.includes('Entry') && x < strip && x + box.w > loopRight &&
+		y + box.h > placed.get('K2Node_CallFunction_L')[1] + 74);
+	check(inside.length === 0, `corridor: nothing stands in the drop strip (${inside.map(([id]) => id)})`);
+	const [, , error] = await quiet(() => relayout.relayoutMeasured(GRAPH, geometryOf(fk), false, false));
+	check(error === null && countOf(fk, 'K2Node_Knot') >= 1,
+		`corridor: the drop knot is created (${error}, ${countOf(fk, 'K2Node_Knot')} knots)`);
+
+	fk = fresh();
+	fk.add('K2Node_FunctionEntry_0', 0, [], [P('then', 'Exec'), P('One'), P('Two')], '|F');
+	foo(fk, 'A', 0, [P('V2')]);
+	foo(fk, 'B', 0);
+	fk.wire('K2Node_FunctionEntry_0', 0, 'K2Node_CallFunction_A', 0);
+	fk.wire('K2Node_CallFunction_A', 0, 'K2Node_CallFunction_B', 0);
+	fk.wire('K2Node_FunctionEntry_0', 2, 'K2Node_CallFunction_A', 2);
+	tree(fk, ['K2Node_CallFunction_B', 1], 4);
+	fk.freeze();
+	nodes = await nodesOf();
+	placed = layout2.layout(nodes, geometryOf(fk));
+	for (const [id, position] of placed)
+	{
+		nodes.get(id).pos = position;
+	}
+	const list = lint.lint(GRAPH, nodes, Object.fromEntries(geometryOf(fk)));
+	check(!list.some((line) => line.includes('passes through') || line.includes('overlap')),
+		`wires: no node stands on a placed wire (${list})`);
+	const entry = placed.get('K2Node_FunctionEntry_0');
+	const wireEnd = placed.get('K2Node_CallFunction_A')[0];
+	check(placed.get('K2Node_CallFunction_Q4')[0] >= entry[0] + box.w, 'wires: the tree is not left of the source');
+	check(wireEnd > entry[0] + box.w, 'wires: a wire between placed nodes exists');
+}
+
+// ---------------------------------------------------------------- entry column, Return column, cache, level check
+{
+	const box = { w: 100, h: 60, hdr: 24, rows: [44, 74, 104], compact: false };
+	const geometryOf = (fk) => new Map([...fk.nodes.keys()].map((id) => [id, box]));
+	const treeAt = (fk, consumer, depth) =>
+	{
+		let target = consumer;
+		for (let level = 1; level <= depth; level++)
+		{
+			const id = `K2Node_CallFunction_P${level}`;
+			const leaf = `K2Node_CallFunction_Q${level}`;
+			fk.add(id, 0, [P('A'), P('B')], [P('ReturnValue')], 'Utilities|Pure');
+			fk.add(leaf, 0, [], [P('ReturnValue')], 'Utilities|Leaf');
+			fk.wire(id, 0, target[0], target[1]);
+			fk.wire(leaf, 0, id, 1);
+			target = [id, 0];
+		}
+	};
+
+	// A: the entry column keeps the position of the entry, nothing stands left of it
+	let fk = fresh();
+	fk.add('K2Node_FunctionEntry_0', 300, [], [P('then', 'Exec')], '|F', 120);
+	foo(fk, 'A', 600, [], 120);
+	fk.wire('K2Node_FunctionEntry_0', 0, 'K2Node_CallFunction_A', 0);
+	treeAt(fk, ['K2Node_CallFunction_A', 1], 4);
+	fk.freeze();
+	let placed = layout2.layout(await nodesOf(), geometryOf(fk));
+	check(placed.get('K2Node_FunctionEntry_0').join() === '300,120',
+		`entry column: the entry stays at its origin (${placed.get('K2Node_FunctionEntry_0')})`);
+	check([...placed.values()].every(([x]) => x >= 300), 'entry column: no node stands left of the column');
+
+	fk = fresh();
+	const eventOuts = () => [P('OutputDelegate', 'Delegate'), P('then', 'Exec')];
+	fk.add('K2Node_Event_5', -640, [], eventOuts(), 'AddEvent|EventBeginPlay', -224);
+	fk.add('K2Node_CustomEvent_0', 0, [], eventOuts(), 'AddEvent|Custom|TestSort', 0);
+	foo(fk, 'A', 0, [], -224);
+	foo(fk, 'B', 300, [], 0);
+	fk.wire('K2Node_Event_5', 1, 'K2Node_CallFunction_A', 0);
+	fk.wire('K2Node_CustomEvent_0', 1, 'K2Node_CallFunction_B', 0);
+	fk.freeze();
+	placed = layout2.layout(await nodesOf(), geometryOf(fk));
+	check(placed.get('K2Node_Event_5')[0] === -640 && placed.get('K2Node_CustomEvent_0')[0] === -640 &&
+		placed.get('K2Node_Event_5')[1] === -224 && placed.get('K2Node_CustomEvent_0')[1] > -224,
+		`event graph: BeginPlay and a custom event share one column (${[...placed].slice(0, 2)})`);
+
+	// B: a Return of a side output stands in the drop column, not right of the whole graph
+	fk = fresh();
+	fk.add('K2Node_FunctionEntry_0', 0, [], [P('then', 'Exec')], '|F');
+	fk.add('K2Node_CallFunction_L', 0, [P('execute', 'Exec')], [P('LoopBody', 'Exec'), P('Completed', 'Exec')],
+		'Utilities|Loop');
+	foo(fk, 'B', 0);
+	fk.add('K2Node_FunctionResult_0', 0, [P('execute', 'Exec')], [], '|ReturnNode');
+	fk.wire('K2Node_FunctionEntry_0', 0, 'K2Node_CallFunction_L', 0);
+	fk.wire('K2Node_CallFunction_L', 0, 'K2Node_CallFunction_B', 0);
+	fk.wire('K2Node_CallFunction_L', 1, 'K2Node_FunctionResult_0', 0);
+	treeAt(fk, ['K2Node_CallFunction_B', 1], 4);
+	fk.freeze();
+	placed = layout2.layout(await nodesOf(), geometryOf(fk));
+	const loopRight = placed.get('K2Node_CallFunction_L')[0] + box.w;
+	const dropColumn = loopRight + layout2.LANE_DROP + 2 * layout2.KNOT_HALF + layout2.EXEC_GAP;
+	const others = [...placed].filter(([id]) => !id.includes('Result'));
+	const graphRight = Math.max(...others.map(([, [x]]) => x + box.w));
+	check(placed.get('K2Node_FunctionResult_0')[0] === dropColumn && dropColumn < graphRight,
+		`return column: x ${placed.get('K2Node_FunctionResult_0')[0]} = ${dropColumn}, graph right ${graphRight}`);
+	check(placed.get('K2Node_FunctionResult_0')[1] >= Math.max(...others.map(([, [, y]]) => y + box.h)),
+		'return column: the Return stays below every other node');
+
+	// C: the cache
+	fk = fresh();
+	fk.add('K2Node_FunctionEntry_0', 0, [], [P('then', 'Exec')], '|F');
+	const literalType = 'Math|Integer|MakeLiteralInt';
+	fk.add('K2Node_CallFunction_M', 0, [P('Value', 'Integer', '7')], [P('ReturnValue')], literalType);
+	fk.add('K2Node_CallFunction_N', 0, [P('Value', 'Integer', '7')], [P('ReturnValue')], literalType);
+	fk.add('K2Node_CallFunction_O', 0, [P('Value', 'Integer', '123456789012')], [P('ReturnValue')], literalType);
+	fk.add('K2Node_CallFunction_Z', 0, [P('Value', 'Integer', '7')], [P('Other')], 'Math|Integer|Other');
+	fk.freeze();
+	const nodes = await nodesOf();
+	const cacheFile = path.join(os.tmpdir(), `geom_cache_${process.pid}.json`);
+	let cache = new geomModule.GeomCache(cacheFile);
+	cache.learn(nodes.get('K2Node_CallFunction_M'), { w: 219, h: 66, hdr: 26, rows: [46], compact: false });
+	cache.save();
+	cache = new geomModule.GeomCache(cacheFile);
+	check(cache.size === 1, 'cache: one signature after a save and a reload');
+	const entryBox = { w: 130, h: 90, hdr: 26, rows: [46], compact: false };
+	const measuredBoxes = new Map([['K2Node_FunctionEntry_0', entryBox]]);
+	const [resolved, guessed] = geomModule.resolveGeometry(nodes, measuredBoxes, cache);
+	check(resolved.get('K2Node_FunctionEntry_0').w === 130, 'cache: measured geometry by id comes first');
+	check(resolved.get('K2Node_CallFunction_N').w === 219 && resolved.get('K2Node_CallFunction_N').h === 66,
+		'cache: same signature and same defaults take the cached width');
+	check(resolved.get('K2Node_CallFunction_O').w === Math.max(219, model.width(nodes.get('K2Node_CallFunction_O'))) &&
+		resolved.get('K2Node_CallFunction_O').h === 66 && resolved.get('K2Node_CallFunction_O').w > 219,
+		`cache: other defaults take max(cached, estimate) (${resolved.get('K2Node_CallFunction_O').w})`);
+	check(guessed.join() === 'K2Node_CallFunction_Z', `cache: another signature stays estimated (${guessed})`);
+	fs.rmSync(cacheFile);
+
+	// a tree whose input comes from the output of the previous exec node stays right of that node
+	fk = fresh();
+	fk.add('K2Node_FunctionEntry_0', 0, [], [P('then', 'Exec')], '|F');
+	fk.add('K2Node_CallFunction_A', 0, [P('execute', 'Exec')], [P('then', 'Exec'), P('Sorted')], 'Utilities|Foo');
+	foo(fk, 'B', 0);
+	fk.add('K2Node_CallFunction_J', 0, [P('Source')], [P('ReturnValue')], 'Utilities|Pure');
+	fk.wire('K2Node_FunctionEntry_0', 0, 'K2Node_CallFunction_A', 0);
+	fk.wire('K2Node_CallFunction_A', 0, 'K2Node_CallFunction_B', 0);
+	fk.wire('K2Node_CallFunction_A', 1, 'K2Node_CallFunction_J', 0);
+	fk.wire('K2Node_CallFunction_J', 0, 'K2Node_CallFunction_B', 1);
+	fk.freeze();
+	placed = layout2.layout(await nodesOf(), geometryOf(fk));
+	check(placed.get('K2Node_CallFunction_J')[0] >= placed.get('K2Node_CallFunction_A')[0] + box.w,
+		`source column: a tree node stands right of its source (${placed.get('K2Node_CallFunction_J')})`);
+
+	// D: the level check
+	const levelGraph = (yB) =>
+	{
+		const fk = fresh();
+		fk.add('K2Node_FunctionEntry_0', 0, [], [P('then', 'Exec')], '|F');
+		foo(fk, 'A', 300, [], yB);
+		fk.wire('K2Node_FunctionEntry_0', 0, 'K2Node_CallFunction_A', 0);
+		return fk;
+	};
+	const level = async (fk, ids) => lint.lint(GRAPH, await nodesOf(), Object.fromEntries(ids.map((id) => [id, box])));
+	let list = await level(levelGraph(30), ['K2Node_FunctionEntry_0', 'K2Node_CallFunction_A']);
+	check(list.includes('exec wire not level: K2Node_FunctionEntry_0.then -> K2Node_CallFunction_A dy -30'),
+		`level: an uneven exec wire is found (${list})`);
+	list = await level(levelGraph(2), ['K2Node_FunctionEntry_0', 'K2Node_CallFunction_A']);
+	check(!list.some((line) => line.includes('not level')), 'level: 2 units are within the tolerance');
+	list = await level(levelGraph(30), ['K2Node_FunctionEntry_0']);
+	check(!list.some((line) => line.includes('not level')) &&
+		list.notes.includes('estimated geometry: 1 nodes (K2Node_CallFunction_A)') &&
+		list.notes.includes('exec wires unchecked: 1'),
+		`level: an estimated node leaves its wire unchecked (${list.notes})`);
 }
 
 server.close();
