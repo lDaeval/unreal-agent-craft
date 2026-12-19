@@ -14,7 +14,9 @@ fail in ways that are hard to see.
 | [`anim-blueprints`](skills/anim-blueprints/SKILL.md) | any Animation Blueprint work: data flow, thread-safe update, Fast Path, AnimGraph and state machine layout, LOD and tick settings. |
 | [`materials`](skills/materials/SKILL.md) | any material work: new material versus instance, master materials, permutations, graph layout, per-pixel cost, Nanite, runtime parameters, `MaterialTools` pitfalls. |
 
-`blueprint-graphs/scripts/` holds Python helpers that lint and re-lay out graphs through the editor MCP endpoint.
+`blueprint-graphs/scripts/` holds Node scripts that lint and re-lay out graphs through the editor MCP endpoint, and
+`mcp/ue_mcp.mjs` is the one client they share: it also calls any toolset from the command line, saves images, and runs
+editor Python (`py`).
 
 ## Install for Claude Code
 
@@ -49,9 +51,9 @@ After cloning your project, run `git submodule update --init`.
 * Unreal Engine 5.x with the Unreal Editor MCP plugin (Epic's built-in editor MCP, toolsets `BlueprintTools`,
   `MaterialTools`, `MaterialInstanceTools`, `UMGToolSet`, `SlateInspectorToolset`) enabled, for the MCP parts of the
   skills. The pitfalls were collected on 5.8.
-* Python 3 for the scripts. The Python that ships with the engine works, for example
-  `<UE>/Engine/Binaries/ThirdParty/Python3/Win64/python.exe`.
-* Environment variables for the scripts: `UE_MCP_HOST` (default `127.0.0.1`) and `UE_MCP_PORT` (default `8000`).
+* Node 18 or newer for the scripts and the client (no packages to install).
+* The endpoint is read from the nearest `.mcp.json` (entry `unreal-mcp`, searched from the client folder and the
+  working directory upwards), or from the environment variable `UE_MCP_URL` (default `http://127.0.0.1:8000/mcp`).
 
 ## Prior art
 
