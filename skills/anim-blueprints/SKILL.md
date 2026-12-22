@@ -165,7 +165,16 @@ The Unreal Editor MCP of 5.8 has no toolset for anim graphs. `BlueprintTools` tr
   work, give the user exact steps for the editor instead of forcing it through Python.
 * `add_function_graph` has no parameter for the `Thread Safe` flag, and no `BlueprintTools` call sets it. Create the
   function, then ask the user to tick `Thread Safe` (or set it from editor Python and confirm in the Details panel), and
-  compile: the compiler reports every non-thread-safe call in it.
+  compile: the compiler reports every non-thread-safe call in it. Do not tick it yourself through the Slate inspector:
+  that takes the user's mouse (see `blueprint-graphs`). Better, design so no new flag is needed: compute the data in
+  the C++ `UAnimInstance` and let the graphs read its members.
+* `Switch on Gameplay Tag` is not thread safe (it calls `NotEqual_TagTag`). A wildcard `Select` does not rebuild its
+  option pins when an enum is connected to its index through MCP. Choose by enum or tag in C++.
+* `delete_node` and `connect_pins` work inside state, transition and blend space sample graphs; `create_node` does
+  not. A getter there cannot be pointed at another variable, so a state that must read new data keeps reading the
+  variable it reads now, and the new value is written into that variable.
+* A pin can read a variable through a Property Access binding with no getter node. Before removing a variable,
+  compile and read the `ErrorMsg` of every node: a broken binding shows as "Invalid field".
 * Class Settings such as `Use Multi Threaded Animation Update` and `Warn About Blueprint Usage` are properties of the
   Anim Blueprint asset, not of its class default object. Check their values in the Class Settings panel after changing
   them from a script.
